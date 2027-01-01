@@ -36,7 +36,6 @@ type worker struct {
 func main() {
 	runtime.LockOSThread()
 	debug.SetGCPercent(-1)
-	goapi.Profile()
 	port, err := strconv.Atoi(os.Getenv("PORT"))
 	check(err)
 	count, err := strconv.Atoi(os.Getenv("MYSQL_CONNECTIONS"))

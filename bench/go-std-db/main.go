@@ -18,7 +18,6 @@ import (
 	"math/big"
 	"net/http"
 	"os"
-	"runtime/pprof"
 	"strconv"
 	"strings"
 	"time"
@@ -219,11 +218,5 @@ func main() {
 		}
 		reply(w, 200, out)
 	})
-	if name := os.Getenv("CPU_PROFILE"); name != "" { // PGO のための記録
-		f, err := os.Create(name)
-		check(err)
-		check(pprof.StartCPUProfile(f))
-		time.AfterFunc(8*time.Second, func() { pprof.StopCPUProfile(); f.Close() })
-	}
 	check(http.ListenAndServe(":"+os.Getenv("PORT"), nil))
 }

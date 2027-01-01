@@ -25,7 +25,6 @@ func check(err error) {
 func main() {
 	runtime.LockOSThread()
 	debug.SetGCPercent(-1) // 起動後は割り当てをしないので、GC を止める
-	goapi.Profile()
 	port, err := strconv.Atoi(os.Getenv("PORT"))
 	check(err)
 	l, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK, 0)

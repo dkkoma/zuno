@@ -24,7 +24,6 @@ func check(err error) {
 }
 
 func main() {
-	goapi.Profile()
 	count, err := strconv.Atoi(os.Getenv("MYSQL_CONNECTIONS"))
 	check(err)
 	master := goapi.LoadMaster()

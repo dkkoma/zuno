@@ -17,7 +17,6 @@ type work struct {
 }
 
 func main() {
-	goapi.Profile()
 	pool := sync.Pool{New: func() any {
 		w := &work{out: make([]byte, 0, 1<<16)}
 		w.h.Init()
