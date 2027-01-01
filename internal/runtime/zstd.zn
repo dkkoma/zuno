@@ -1,0 +1,1545 @@
+// zstd の展開と圧縮 (RFC 8878)。
+//
+// zstd は 2 段構えでデータを縮める。
+//
+//   1. 前に出たものと同じ並びを「n バイト前から m バイト写す」に置き換える。
+//      置き換えられなかった文字を「リテラル」、置き換えの指示を「シーケンス」と呼ぶ。
+//   2. よく出る値ほど短いビットで表す。リテラルにはハフマン符号を、
+//      シーケンスには FSE という符号を使う。
+//
+// FSE は「今の状態」を持つ符号で、1 つの値を 1 ビット未満で表せることもある。
+// 状態ごとに「出す値、次に読むビット数、次の状態の基準」を表に並べておき、
+// 表を引いて進む。どちらの符号も、書いた順とは逆に、後ろから前へ読む。
+
+const RT_Z_MAGIC = 0xfd2fb528
+const RT_Z_BLOCK = 131072 // ブロックの大きさの上限
+const RT_Z_HUF_LOG = 11   // ハフマン符号の最長のビット数
+
+// シーケンスを作る 3 種類の値 (リテラルの長さ、距離、写す長さ) の符号の情報
+struct RtZKind {
+  table: i64      // 展開に使う表
+  log: i64        // 表の大きさは 2 の log 乗。まだ表がなければ -1
+  own: i64        // データに付いてきた表を置く場所
+  preset: i64     // 仕様で決まっている表
+  preset_log: i64
+  max_log: i64
+  max_symbol: i64
+  encode: i64     // 圧縮に使う表
+  encode_log: i64
+  encode_own: i64
+  encode_preset: i64
+  codes: i64      // 圧縮するときの、シーケンスごとの番号 (1 バイトずつ)
+}
+
+global rt_z_free: i64    // 作業用メモリの、まだ使っていない場所
+global rt_z_kinds: i64   // RtZKind が 3 つ
+global rt_z_probs: i64   // 値ごとの出やすさ。出やすさ -1 を表せるように、1 を足して入れる
+global rt_z_next: i64    // 表を作るための作業場所
+global rt_z_weights: i64 // ハフマン符号の長さを決める重み (1 バイトずつ)
+global rt_z_weight_table: i64
+global rt_z_huf: i64     // ハフマン符号の展開の表。[文字][ビット数] が 2 の log 乗個
+global rt_z_huf_log: i64 // まだ表がなければ 0
+global rt_z_lits: i64    // リテラル
+global rt_z_ll_base: i64 // リテラルの長さの番号 -> 基準の値
+global rt_z_ll_bits: i64 // リテラルの長さの番号 -> 続けて読むビット数
+global rt_z_ml_base: i64
+global rt_z_ml_bits: i64
+global rt_z_lit: i64     // 今のブロックのリテラルの場所
+global rt_z_lit_len: i64
+
+fn rt_z_take(size: i64) -> i64 {
+  let p = rt_z_free
+  rt_z_free = p + (size + 15) / 16 * 16
+  return p
+}
+
+fn rt_z_kind(i: i64) -> RtZKind { return at(rt_z_kinds + i * 96) }
+
+// 空白で区切った数を、add を足して 4 バイトずつ並べる。並べた数を返す。
+fn rt_z_numbers(dst: i64, text: str, add: i64) -> i64 {
+  let mut p = str_ptr(text)
+  let end = p + text.len
+  let mut n = 0
+  while p < end {
+    let mut sign = 1
+    if load8(p) == '-' {
+      sign = -1
+      p = p + 1
+    }
+    let mut v = 0
+    while p < end && load8(p) != ' ' {
+      v = v * 10 + load8(p) - '0'
+      p = p + 1
+    }
+    store32(dst + n * 4, sign * v + add)
+    n = n + 1
+    p = p + 1
+  }
+  return n
+}
+
+fn rt_z_init() {
+  rt_z_free = rt_must(rt_mmap(2621440) - 1, "mmap") + 1
+  rt_z_kinds = rt_z_take(3 * 96)
+  rt_z_probs = rt_z_take(256 * 4)
+  rt_z_next = rt_z_take(256 * 4)
+  rt_z_weights = rt_z_take(256)
+  rt_z_weight_table = rt_z_take(64 * 4)
+  rt_z_huf = rt_z_take(2048 * 2)
+  rt_z_ll_base = rt_z_take(36 * 4)
+  rt_z_ll_bits = rt_z_take(36 * 4)
+  rt_z_ml_base = rt_z_take(53 * 4)
+  rt_z_ml_bits = rt_z_take(53 * 4)
+  rt_z_numbers(rt_z_ll_base, "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 18 20 22 24 28 32 40 48 64 128 256 512 1024 2048 4096 8192 16384 32768 65536", 0)
+  rt_z_numbers(rt_z_ll_bits, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 2 2 3 3 4 6 7 8 9 10 11 12 13 14 15 16", 0)
+  rt_z_numbers(rt_z_ml_base, "3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 37 39 41 43 47 51 59 67 83 99 131 259 515 1027 2051 4099 8195 16387 32771 65539", 0)
+  rt_z_numbers(rt_z_ml_bits, "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 1 1 1 2 2 3 3 4 4 5 7 8 9 10 11 12 13 14 15 16", 0)
+  rt_zc_init()
+  rt_z_preset(0, 6, 9, 35, "4 3 2 2 2 2 2 2 2 2 2 2 2 1 1 1 2 2 2 2 2 2 2 2 2 3 2 1 1 1 1 1 -1 -1 -1 -1")
+  rt_z_preset(1, 5, 8, 31, "1 1 1 1 1 1 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1")
+  rt_z_preset(2, 6, 9, 52, "1 4 3 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1 -1 -1")
+  rt_z_lits = rt_z_take(RT_Z_BLOCK + 64)
+}
+
+fn rt_z_preset(i: i64, log: i64, max_log: i64, max_symbol: i64, probs: str) {
+  let mut k = rt_z_kind(i)
+  k.preset = rt_z_take(4 << log)
+  k.preset_log = log
+  k.max_log = max_log
+  k.max_symbol = max_symbol
+  k.own = rt_z_take(4 << max_log)
+  let n = rt_z_numbers(rt_z_probs, probs, 1)
+  rt_z_build(k.preset, log, n)
+  k.encode_preset = rt_z_take(RT_ZC_FSE_SIZE)
+  k.encode_own = rt_z_take(RT_ZC_FSE_SIZE)
+  rt_zc_build(k.encode_preset, log, n)
+}
+
+// ---- ビットを読む ----
+
+// base から並ぶビットのうち、pos の手前の n ビット (31 まで) を読む。
+// 先頭より前は 0 とみなす。
+fn rt_z_bits(base: i64, pos: i64, n: i64) -> i64 {
+  let low = pos - n
+  if low >= 0 { return load64(base + (low >> 3)) >> (low & 7) & ((1 << n) - 1) }
+  if pos <= 0 { return 0 }
+  return load64(base) << (0 - low) & ((1 << n) - 1)
+}
+
+// 後ろから読むビット列の、最初の位置を求める。
+// 最後のバイトの一番上の 1 は、終わりの印なので読まない。
+fn rt_z_start(p: i64, size: i64) -> i64 {
+  if size < 1 || load8(p + size - 1) == 0 { throw("BadRequest") }
+  return size * 8 - 8 + high_bit(load8(p + size - 1))
+}
+
+// ---- FSE の表 ----
+
+global rt_z_table_log: i64 // rt_z_read_probs が読んだ、表の大きさ
+
+// 値ごとの出やすさを rt_z_probs に読む。値の種類の数を返し、続きの場所を rt_z_pos に入れる。
+fn rt_z_read_probs(p: i64, end: i64, max_log: i64, max_symbol: i64) -> i64 {
+  if p >= end { throw("BadRequest") }
+  let log = (load8(p) & 15) + 5
+  if log > max_log { throw("BadRequest") }
+  let mut pos = 4             // 読んだビット数
+  let mut remaining = 1 << log // まだ配っていない出やすさ。合計は表の大きさになる
+  let mut n = 0
+  while remaining > 0 {
+    if n > max_symbol { throw("BadRequest") }
+    // 0 から remaining + 1 までの数。小さい数は、1 ビット短く書いてある。
+    let bits = high_bit(remaining + 1) + 1
+    let half = 1 << (bits - 1)
+    let short = half + half - 1 - (remaining + 1)
+    let mut v = load32(p + (pos >> 3)) >> (pos & 7) & (half + half - 1)
+    pos = pos + bits
+    if v & (half - 1) < short {
+      v = v & (half - 1)
+      pos = pos - 1
+    } else if v >= half {
+      v = v - short
+    }
+    store32(rt_z_probs + n * 4, v)
+    n = n + 1
+    if v == 0 { remaining = remaining - 1 } else { remaining = remaining - (v - 1) }
+    if v == 1 { // 出やすさ 0。後にいくつ 0 が続くかが、2 ビットずつ書いてある
+      let mut repeat = 3
+      while repeat == 3 {
+        repeat = load32(p + (pos >> 3)) >> (pos & 7) & 3
+        pos = pos + 2
+        let mut i = 0
+        while i < repeat {
+          if n > max_symbol { throw("BadRequest") }
+          store32(rt_z_probs + n * 4, 1)
+          n = n + 1
+          i = i + 1
+        }
+      }
+    }
+  }
+  if remaining != 0 || p + ((pos + 7) >> 3) > end { throw("BadRequest") }
+  rt_z_pos = p + ((pos + 7) >> 3)
+  rt_z_table_log = log
+  return n
+}
+
+global rt_z_pos: i64
+
+// 出やすい値ほど多くの状態を持つように、表の中へ散らばらせて置く。
+// 表の 1 項目は [値 1][ビット数 1][次の状態の基準 2] の 4 バイト。
+fn rt_z_spread(table: i64, log: i64, n: i64) {
+  let size = 1 << log
+  let mut high = size - 1
+  let mut s = 0
+  while s < n { // 出やすさ -1 (とても珍しい値) は、表の最後に 1 つだけ置く
+    if load32(rt_z_probs + s * 4) == 0 {
+      store32(table + high * 4, s)
+      high = high - 1
+    }
+    s = s + 1
+  }
+  let step = (size >> 1) + (size >> 3) + 3
+  let mut pos = 0
+  s = 0
+  while s < n {
+    let mut left = load32(rt_z_probs + s * 4) - 1
+    while left > 0 {
+      store32(table + pos * 4, s)
+      pos = (pos + step) & (size - 1)
+      while pos > high { pos = (pos + step) & (size - 1) }
+      left = left - 1
+    }
+    s = s + 1
+  }
+}
+
+fn rt_z_build(table: i64, log: i64, n: i64) {
+  rt_z_spread(table, log, n)
+  let next = rt_z_next
+  let mut s = 0
+  while s < n {
+    let v = load32(rt_z_probs + s * 4)
+    if v == 0 { store32(next + s * 4, 1) } else { store32(next + s * 4, v - 1) }
+    s = s + 1
+  }
+  let size = 1 << log
+  let mut i = 0
+  while i < size {
+    let symbol = load32(table + i * 4)
+    let x = load32(next + symbol * 4)
+    store32(next + symbol * 4, x + 1)
+    let bits = log - high_bit(x)
+    store32(table + i * 4, symbol | bits << 8 | ((x << bits) - size) << 16)
+    i = i + 1
+  }
+}
+
+// ---- ハフマン符号 ----
+
+// 表を読み、続きの場所を返す。
+fn rt_z_read_huffman(p: i64, end: i64) -> i64 {
+  if p >= end { throw("BadRequest") }
+  let head = load8(p)
+  let weights = rt_z_weights
+  let mut n = 0
+  let mut next = 0
+  if head >= 128 { // 4 ビットずつ、そのまま並んでいる
+    n = head - 127
+    next = p + 1 + ((n + 1) >> 1)
+    if next > end { throw("BadRequest") }
+    let mut i = 0
+    while i < n {
+      let b = load8(p + 1 + (i >> 1))
+      if i & 1 == 0 { store8(weights + i, b >> 4) } else { store8(weights + i, b & 15) }
+      i = i + 1
+    }
+  } else {
+    next = p + 1 + head
+    if next > end { throw("BadRequest") }
+    n = rt_z_read_weights(p + 1, next)
+  }
+
+  // 最後の文字の重みは書かれていない。合計が 2 の累乗になるように決まる。
+  let mut sum = 0
+  let mut s = 0
+  while s < n {
+    let w = load8(weights + s)
+    if w > RT_Z_HUF_LOG { throw("BadRequest") }
+    if w > 0 { sum = sum + (1 << (w - 1)) }
+    s = s + 1
+  }
+  if sum == 0 { throw("BadRequest") }
+  let log = high_bit(sum) + 1
+  if log > RT_Z_HUF_LOG { throw("BadRequest") }
+  let left = (1 << log) - sum
+  if left & (left - 1) != 0 { throw("BadRequest") }
+  store8(weights + n, high_bit(left) + 1)
+  n = n + 1
+
+  // 重みが 1 増えると、表の中で占める数が 2 倍になる。
+  let mut at_entry = rt_z_huf
+  let mut weight = 1
+  while weight <= log {
+    s = 0
+    while s < n {
+      if load8(weights + s) == weight {
+        let entry = s | (log + 1 - weight) << 8
+        let stop = at_entry + (2 << (weight - 1))
+        while at_entry < stop {
+          store16(at_entry, entry)
+          at_entry = at_entry + 2
+        }
+      }
+      s = s + 1
+    }
+    weight = weight + 1
+  }
+  rt_z_huf_log = log
+  return next
+}
+
+// FSE で縮めてある重みを読む。2 つの状態を交互に使う。
+fn rt_z_read_weights(p: i64, end: i64) -> i64 {
+  let kinds = rt_z_read_probs(p, end, 6, 255)
+  let log = rt_z_table_log
+  let table = rt_z_weight_table
+  rt_z_build(table, log, kinds)
+  let base = rt_z_pos
+  let mut pos = rt_z_start(base, end - base)
+  let mut a = rt_z_bits(base, pos, log)
+  let mut b = rt_z_bits(base, pos - log, log)
+  pos = pos - log * 2
+  if pos < 0 { throw("BadRequest") }
+  let mut n = 0
+  while true {
+    if n >= 254 { throw("BadRequest") }
+    let e = load32(table + a * 4)
+    store8(rt_z_weights + n, e)
+    n = n + 1
+    let bits = e >> 8 & 255
+    a = (e >> 16) + rt_z_bits(base, pos, bits)
+    pos = pos - bits
+    let other = a // 次は、もう一方の状態の番
+    a = b
+    b = other
+    if pos < 0 { // ビットを使い切った。残った状態が、最後の値を表す
+      store8(rt_z_weights + n, load32(table + a * 4))
+      return n + 1
+    }
+  }
+}
+
+// ハフマン符号の 1 本のビット列から、n 文字を取り出す。
+fn rt_z_huffman(base: i64, size: i64, dst: i64, n: i64) {
+  let mut pos = rt_z_start(base, size)
+  let table = rt_z_huf
+  let log = rt_z_huf_log
+  let mask = (1 << log) - 1
+  let mut q = dst
+  let end = dst + n
+  // 8 バイトを 1 度に読み、4 文字ずつ取り出す。
+  while pos >= 64 && q + 4 <= end {
+    let from = ((pos + 7) >> 3) - 8
+    let v = load64(base + from)
+    let mut rest = pos - from * 8 - log
+    let e1 = load16(table + (v >> rest & mask) * 2)
+    rest = rest - (e1 >> 8)
+    let e2 = load16(table + (v >> rest & mask) * 2)
+    rest = rest - (e2 >> 8)
+    let e3 = load16(table + (v >> rest & mask) * 2)
+    rest = rest - (e3 >> 8)
+    let e4 = load16(table + (v >> rest & mask) * 2)
+    rest = rest - (e4 >> 8)
+    store32(q, e1 & 255 | (e2 & 255) << 8 | (e3 & 255) << 16 | (e4 & 255) << 24)
+    pos = rest + log + from * 8
+    q = q + 4
+  }
+  while q < end {
+    let e = load16(table + rt_z_bits(base, pos, log) * 2)
+    store8(q, e)
+    pos = pos - (e >> 8)
+    q = q + 1
+  }
+  if pos != 0 { throw("BadRequest") }
+}
+
+// リテラルを読み、場所と長さを rt_z_lit と rt_z_lit_len に入れる。続きの場所を返す。
+fn rt_z_literals(p: i64, end: i64) -> i64 {
+  if p >= end { throw("BadRequest") }
+  let kind = load8(p) & 3
+  let form = load8(p) >> 2 & 3
+  if kind < 2 {
+    let mut size = load8(p) >> 3
+    let mut q = p + 1
+    if form == 1 {
+      size = load16(p) >> 4
+      q = p + 2
+    } else if form == 3 {
+      size = load32(p) >> 4 & 0xfffff
+      q = p + 3
+    }
+    if size > RT_Z_BLOCK { throw("BadRequest") }
+    rt_z_lit_len = size
+    if kind == 0 { // そのまま
+      rt_z_lit = q
+      if q + size > end { throw("BadRequest") }
+      return q + size
+    }
+    if q >= end { throw("BadRequest") } // 同じ文字の繰り返し
+    rt_z_lit = rt_z_lits
+    rt_z_fill(rt_z_lits, load8(q), size)
+    return q + 1
+  }
+
+  let mut bits = 10
+  let mut q = p + 3
+  if form >= 2 {
+    bits = 14
+    q = p + 4
+  }
+  if form == 3 {
+    bits = 18
+    q = p + 5
+  }
+  let head = load64(p)
+  let size = head >> 4 & ((1 << bits) - 1)
+  let packed = head >> (4 + bits) & ((1 << bits) - 1)
+  let next = q + packed
+  if size > RT_Z_BLOCK || next > end { throw("BadRequest") }
+  if kind == 2 {
+    q = rt_z_read_huffman(q, next)
+  } else if rt_z_huf_log == 0 { // 前のブロックの表を使うはずが、まだない
+    throw("BadRequest")
+  }
+  rt_z_lit = rt_z_lits
+  rt_z_lit_len = size
+  if form == 0 {
+    rt_z_huffman(q, next - q, rt_z_lits, size)
+    return next
+  }
+  // 4 本に分けてある。最初の 3 本の長さが、先頭に並んでいる。
+  if q + 6 > next || size < 6 { throw("BadRequest") }
+  let a = load16(q)
+  let b = load16(q + 2)
+  let c = load16(q + 4)
+  q = q + 6
+  let part = (size + 3) >> 2
+  if q + a + b + c > next || part * 3 > size { throw("BadRequest") }
+  rt_z_huffman(q, a, rt_z_lits, part)
+  rt_z_huffman(q + a, b, rt_z_lits + part, part)
+  rt_z_huffman(q + a + b, c, rt_z_lits + part * 2, part)
+  rt_z_huffman(q + a + b + c, next - (q + a + b + c), rt_z_lits + part * 3, size - part * 3)
+  return next
+}
+
+fn rt_z_fill(dst: i64, c: i64, size: i64) {
+  let mut i = 0
+  while i < size {
+    store8(dst + i, c)
+    i = i + 1
+  }
+}
+
+// ---- 展開 ----
+
+// 種類 i の表を用意する。続きの場所を返す。
+fn rt_z_table(i: i64, mode: i64, p: i64, end: i64) -> i64 {
+  let mut k = rt_z_kind(i)
+  if mode == 0 { // 仕様で決まっている表
+    k.table = k.preset
+    k.log = k.preset_log
+    return p
+  }
+  if mode == 1 { // 全部が同じ値
+    if p >= end || load8(p) > k.max_symbol { throw("BadRequest") }
+    k.table = k.own
+    k.log = 0
+    store32(k.own, load8(p))
+    return p + 1
+  }
+  if mode == 2 { // 表が付いてきた
+    let n = rt_z_read_probs(p, end, k.max_log, k.max_symbol)
+    rt_z_build(k.own, rt_z_table_log, n)
+    k.table = k.own
+    k.log = rt_z_table_log
+    return rt_z_pos
+  }
+  if k.log < 0 { throw("BadRequest") } // 前のブロックの表を使うはずが、まだない
+  return p
+}
+
+global rt_z_rep1: i64 // 最近使った 3 つの距離
+global rt_z_rep2: i64
+global rt_z_rep3: i64
+
+// 写す距離を決める。3 以下の数は「最近使った距離」を表す。
+fn rt_z_offset(v: i64, lit_len: i64) -> i64 {
+  let mut which = v
+  if v > 3 {
+    rt_z_rep3 = rt_z_rep2
+    rt_z_rep2 = rt_z_rep1
+    rt_z_rep1 = v - 3
+    return v - 3
+  }
+  if lit_len == 0 { which = v + 1 }
+  if which == 1 { return rt_z_rep1 }
+  let mut offset = rt_z_rep2
+  if which == 3 { offset = rt_z_rep3 }
+  if which == 4 { offset = rt_z_rep1 - 1 }
+  if offset == 0 { throw("BadRequest") }
+  if which != 2 { rt_z_rep3 = rt_z_rep2 }
+  rt_z_rep2 = rt_z_rep1
+  rt_z_rep1 = offset
+  return offset
+}
+
+fn rt_z_too_large() {
+  rt_status = 413
+  throw("BodyTooLarge")
+}
+
+// q の offset バイト前から、size バイトを写す。
+// 距離が長さより短いときは、写したばかりの部分をまた写すことになる。
+fn rt_z_match(q: i64, offset: i64, size: i64) {
+  let end = q + size
+  let mut d = q
+  let mut s = q - offset
+  if offset >= 8 {
+    while d < end { // 終わりを少し越えて書く。先には余白がある
+      store64(d, load64(s))
+      d = d + 8
+      s = s + 8
+    }
+    return
+  }
+  while d < end {
+    store8(d, load8(s))
+    d = d + 1
+    s = s + 1
+  }
+}
+
+// 圧縮されたブロック 1 つを out に展開し、書き終わりの場所を返す。
+fn rt_z_block(start: i64, end: i64, base: i64, out: i64, limit: i64) -> i64 {
+  let mut p = rt_z_literals(start, end)
+  let mut lit = rt_z_lit
+  let lit_end = rt_z_lit + rt_z_lit_len
+  let mut q = out
+
+  if p >= end { throw("BadRequest") }
+  let mut count = load8(p)
+  p = p + 1
+  if count == 255 {
+    count = load16(p) + 0x7f00
+    p = p + 2
+  } else if count >= 128 {
+    count = ((count - 128) << 8) + load8(p)
+    p = p + 1
+  }
+  if count > 0 {
+    if p >= end { throw("BadRequest") }
+    let modes = load8(p)
+    if modes & 3 != 0 { throw("BadRequest") }
+    p = rt_z_table(0, modes >> 6, p + 1, end)
+    p = rt_z_table(1, modes >> 4 & 3, p, end)
+    p = rt_z_table(2, modes >> 2 & 3, p, end)
+    let kl = rt_z_kind(0)
+    let ko = rt_z_kind(1)
+    let km = rt_z_kind(2)
+    let mut pos = rt_z_start(p, end - p)
+    let mut ls = rt_z_bits(p, pos, kl.log)
+    pos = pos - kl.log
+    let mut os = rt_z_bits(p, pos, ko.log)
+    pos = pos - ko.log
+    let mut ms = rt_z_bits(p, pos, km.log)
+    pos = pos - km.log
+    while true {
+      let le = load32(kl.table + ls * 4)
+      let oe = load32(ko.table + os * 4)
+      let me = load32(km.table + ms * 4)
+      let ob = oe & 255
+      let offset_value = (1 << ob) + rt_z_bits(p, pos, ob)
+      pos = pos - ob
+      let mb = load32(rt_z_ml_bits + (me & 255) * 4)
+      let size = load32(rt_z_ml_base + (me & 255) * 4) + rt_z_bits(p, pos, mb)
+      pos = pos - mb
+      let lb = load32(rt_z_ll_bits + (le & 255) * 4)
+      let lit_len = load32(rt_z_ll_base + (le & 255) * 4) + rt_z_bits(p, pos, lb)
+      pos = pos - lb
+
+      if lit_len > lit_end - lit { throw("BadRequest") }
+      if q + lit_len + size > limit { rt_z_too_large() }
+      copy(q, lit, lit_len)
+      q = q + lit_len
+      lit = lit + lit_len
+      let offset = rt_z_offset(offset_value, lit_len)
+      if offset > q - base { throw("BadRequest") }
+      rt_z_match(q, offset, size)
+      q = q + size
+
+      count = count - 1
+      if count == 0 { break }
+      ls = (le >> 16) + rt_z_bits(p, pos, le >> 8 & 255)
+      pos = pos - (le >> 8 & 255)
+      ms = (me >> 16) + rt_z_bits(p, pos, me >> 8 & 255)
+      pos = pos - (me >> 8 & 255)
+      os = (oe >> 16) + rt_z_bits(p, pos, oe >> 8 & 255)
+      pos = pos - (oe >> 8 & 255)
+      if pos < 0 { throw("BadRequest") }
+    }
+    if pos != 0 { throw("BadRequest") }
+  } else if p != end {
+    throw("BadRequest")
+  }
+  let rest = lit_end - lit
+  if q + rest > limit { rt_z_too_large() }
+  copy(q, lit, rest)
+  return q + rest
+}
+
+// src の size バイトを dst に展開し、長さを返す。不正なデータなら中断する。
+// dst には limit バイトのほかに、16 バイトの余白が必要。
+fn rt_unzstd(src: i64, size: i64, dst: i64, limit: i64) -> i64 {
+  let end = src + size
+  let mut p = src
+  let mut q = dst
+  if size == 0 { throw("BadRequest") }
+  while p < end {
+    if end - p < 8 { throw("BadRequest") }
+    let magic = load32(p)
+    if magic & 0xfffffff0 == 0x184d2a50 { // 読み飛ばしてよいデータ
+      p = p + 8 + load32(p + 4)
+      if p > end { throw("BadRequest") }
+      continue
+    }
+    if magic != RT_Z_MAGIC { throw("BadRequest") }
+    let flags = load8(p + 4)
+    let single = flags & 32 != 0
+    p = p + 5
+    if flags & 8 != 0 { throw("BadRequest") }
+    if !single { p = p + 1 }
+    // 辞書の番号。辞書は使わないので、0 以外は断る。
+    let dict = flags & 3
+    if dict == 1 && load8(p) != 0 || dict == 2 && load16(p) != 0 || dict == 3 && load32(p) != 0 { throw("BadRequest") }
+    if dict == 3 { p = p + 4 } else { p = p + dict }
+    // 展開後の長さ。書かれていないこともある。
+    let mut want = -1
+    let form = flags >> 6
+    if form == 0 && single {
+      want = load8(p)
+      p = p + 1
+    } else if form == 1 {
+      want = load16(p) + 256
+      p = p + 2
+    } else if form == 2 {
+      want = load32(p)
+      p = p + 4
+    } else if form == 3 {
+      want = load64(p)
+      p = p + 8
+      if want < 0 { rt_z_too_large() }
+    }
+    if want > limit { rt_z_too_large() }
+
+    let base = q
+    let stop = dst + limit
+    rt_z_huf_log = 0
+    rt_z_rep1 = 1
+    rt_z_rep2 = 4
+    rt_z_rep3 = 8
+    let mut i = 0
+    while i < 3 {
+      let mut k = rt_z_kind(i)
+      k.log = -1
+      i = i + 1
+    }
+    let mut last = false
+    while !last {
+      if p + 3 > end { throw("BadRequest") }
+      let head = load32(p) & 0xffffff
+      p = p + 3
+      last = head & 1 == 1
+      let kind = head >> 1 & 3
+      let length = head >> 3
+      if length > RT_Z_BLOCK { throw("BadRequest") }
+      if kind == 1 {
+        if p >= end { throw("BadRequest") }
+        if q + length > stop { rt_z_too_large() }
+        rt_z_fill(q, load8(p), length)
+        q = q + length
+        p = p + 1
+      } else {
+        if kind == 3 || p + length > end { throw("BadRequest") }
+        if kind == 0 {
+          if q + length > stop { rt_z_too_large() }
+          copy(q, p, length)
+          q = q + length
+        } else {
+          q = rt_z_block(p, p + length, base, q, stop)
+        }
+        p = p + length
+      }
+    }
+    if want >= 0 && q - base != want { throw("BadRequest") }
+    if flags & 4 != 0 {
+      if p + 4 > end || load32(p) != rt_xxh64(base, q - base) & 0xffffffff { throw("BadRequest") }
+      p = p + 4
+    }
+  }
+  return q - dst
+}
+
+// ---- 壊れていないかを確かめるための XXH64 ----
+
+const RT_XX1 = -7046029288634856825
+const RT_XX2 = -4417276706812531889
+const RT_XX3 = 1609587929392839161
+const RT_XX4 = -8796714831421723037
+const RT_XX5 = 2870177450012600261
+
+fn rt_xx_round(acc: i64, v: i64) -> i64 {
+  let x = wrap_add(acc, wrap_mul(v, RT_XX2))
+  return wrap_mul(x << 31 | shift_right(x, 33), RT_XX1)
+}
+
+fn rt_xx_merge(h: i64, acc: i64) -> i64 {
+  return wrap_add(wrap_mul(h ^ rt_xx_round(0, acc), RT_XX1), RT_XX4)
+}
+
+fn rt_xxh64(start: i64, size: i64) -> i64 {
+  let end = start + size
+  let mut p = start
+  let mut h = RT_XX5
+  if size >= 32 {
+    let mut a = wrap_add(RT_XX1, RT_XX2)
+    let mut b = RT_XX2
+    let mut c = 0
+    let mut d = wrap_mul(RT_XX1, -1)
+    while p + 32 <= end {
+      a = rt_xx_round(a, load64(p))
+      b = rt_xx_round(b, load64(p + 8))
+      c = rt_xx_round(c, load64(p + 16))
+      d = rt_xx_round(d, load64(p + 24))
+      p = p + 32
+    }
+    h = wrap_add(a << 1 | shift_right(a, 63), b << 7 | shift_right(b, 57))
+    h = wrap_add(h, wrap_add(c << 12 | shift_right(c, 52), d << 18 | shift_right(d, 46)))
+    h = rt_xx_merge(rt_xx_merge(rt_xx_merge(rt_xx_merge(h, a), b), c), d)
+  }
+  h = wrap_add(h, size)
+  while p + 8 <= end {
+    h = h ^ rt_xx_round(0, load64(p))
+    h = wrap_add(wrap_mul(h << 27 | shift_right(h, 37), RT_XX1), RT_XX4)
+    p = p + 8
+  }
+  if p + 4 <= end {
+    h = h ^ wrap_mul(load32(p), RT_XX1)
+    h = wrap_add(wrap_mul(h << 23 | shift_right(h, 41), RT_XX2), RT_XX3)
+    p = p + 4
+  }
+  while p < end {
+    h = h ^ wrap_mul(load8(p), RT_XX5)
+    h = wrap_mul(h << 11 | shift_right(h, 53), RT_XX1)
+    p = p + 1
+  }
+  h = wrap_mul(h ^ shift_right(h, 33), RT_XX2)
+  h = wrap_mul(h ^ shift_right(h, 29), RT_XX3)
+  return h ^ shift_right(h, 32)
+}
+
+// ==== 圧縮 ====
+//
+// 1. 同じ並びを探す。5 バイトごとの目印 (ハッシュ) から、最後に見た場所を引く。
+// 2. リテラルをハフマン符号で、シーケンスを FSE で書く。
+
+const RT_ZC_FSE_SIZE = 2048 // 圧縮に使う表 1 つの大きさ
+const RT_ZC_HASH = 8192     // 目印の表の項目数。変えるなら下の shift_right の幅も変える
+
+global rt_zc_hash: i64
+global rt_zc_base: i64   // 目印の表に入れる位置の下駄。前の呼び出しの残りと区別する
+global rt_zc_seqs: i64   // シーケンスの並び。1 つにつき [リテラルの長さ 4][写す長さ 4][距離 4]
+global rt_zc_count: i64
+global rt_zc_counts: i64 // 値ごとの出現数
+global rt_zc_symbols: i64 // 表を作るための作業場所
+global rt_zc_ll_codes: i64 // リテラルの長さ (63 まで) -> 番号
+global rt_zc_ml_codes: i64 // 写す長さ - 3 (127 まで) -> 番号
+global rt_zc_order: i64  // 出現数の少ない順に並べた文字
+global rt_zc_nodes: i64  // ハフマン木の節。[出現数 4][親 4][深さ 4]
+global rt_zc_huf: i64    // 文字 -> [符号 2][長さ 2]
+global rt_zc_out: i64    // 圧縮した結果
+
+fn rt_zc_init() {
+  rt_zc_hash = rt_z_take(RT_ZC_HASH * 4)
+  rt_zc_base = 1
+  rt_zc_seqs = rt_z_take(32768 * 12 + 64)
+  rt_zc_counts = rt_z_take(256 * 4)
+  rt_zc_symbols = rt_z_take(512 * 4)
+  rt_zc_ll_codes = rt_z_take(64)
+  rt_zc_ml_codes = rt_z_take(128)
+  rt_zc_order = rt_z_take(256)
+  rt_zc_nodes = rt_z_take(512 * 12)
+  rt_zc_huf = rt_z_take(256 * 4)
+  rt_zc_out = rt_z_take(1048576)
+  let mut i = 0
+  while i < 3 {
+    let mut k = rt_z_kind(i)
+    k.codes = rt_z_take(32768 + 16)
+    i = i + 1
+  }
+  let mut v = 0
+  let mut code = 0
+  while v < 64 {
+    if load32(rt_z_ll_base + (code + 1) * 4) <= v { code = code + 1 }
+    store8(rt_zc_ll_codes + v, code)
+    v = v + 1
+  }
+  v = 0
+  code = 0
+  while v < 128 {
+    if load32(rt_z_ml_base + (code + 1) * 4) <= v + 3 { code = code + 1 }
+    store8(rt_zc_ml_codes + v, code)
+    v = v + 1
+  }
+}
+
+// ---- FSE で書く ----
+
+// rt_z_probs から、圧縮に使う表を作る。形は次のとおり。
+//   先頭から 1024 バイト: 次の状態 (2 バイトずつ)
+//   その後: 値ごとに [ビット数の計算に使う数 8][次の状態を引く基準 8]
+fn rt_zc_build(t: i64, log: i64, n: i64) {
+  let size = 1 << log
+  rt_z_spread(rt_zc_symbols, log, n)
+  let mut total = 0
+  let mut s = 0
+  while s < n {
+    let mut count = load32(rt_z_probs + s * 4) - 1
+    if count < 0 { count = 1 }
+    store32(rt_z_next + s * 4, total)
+    let e = t + 1024 + s * 16
+    if count == 1 {
+      store64(e, (log << 16) - size)
+    } else if count > 1 {
+      let bits = log - high_bit(count - 1)
+      store64(e, (bits << 16) - (count << bits))
+    }
+    store64(e + 8, total - count)
+    total = total + count
+    s = s + 1
+  }
+  let mut i = 0
+  while i < size {
+    let next = rt_z_next + load32(rt_zc_symbols + i * 4) * 4
+    let slot = load32(next)
+    store32(next, slot + 1)
+    store16(t + slot * 2, size + i)
+    i = i + 1
+  }
+}
+
+// 最後の値だけを表す、最初の状態。
+fn rt_zc_first(t: i64, symbol: i64) -> i64 {
+  let e = t + 1024 + symbol * 16
+  let bits = (load64(e) + 32768) >> 16
+  let v = (bits << 16) - load64(e)
+  return load16(t + ((v >> bits) + load64(e + 8)) * 2)
+}
+
+// 出現数 rt_zc_counts を、合計が 2 の log 乗になる「出やすさ」に直して rt_z_probs に入れる。
+fn rt_zc_normalize(n: i64, total: i64, log: i64) {
+  let size = 1 << log
+  let mut left = size
+  let mut s = 0
+  while s < n {
+    let c = load32(rt_zc_counts + s * 4)
+    let mut v = 0
+    if c > 0 {
+      v = (c * size * 2 + total) / (total * 2)
+      if v == 0 { v = 1 }
+    }
+    left = left - v
+    store32(rt_z_probs + s * 4, v + 1)
+    s = s + 1
+  }
+  while left != 0 { // 丸めた分のずれは、一番大きいもので調整する
+    let mut best = 0
+    s = 1
+    while s < n {
+      if load32(rt_z_probs + s * 4) > load32(rt_z_probs + best * 4) { best = s }
+      s = s + 1
+    }
+    let v = load32(rt_z_probs + best * 4)
+    if left > 0 {
+      store32(rt_z_probs + best * 4, v + left)
+      left = 0
+    } else {
+      store32(rt_z_probs + best * 4, v - 1)
+      left = left + 1
+    }
+  }
+}
+
+// 出やすさを書く。rt_z_read_probs の逆。続きの場所を返す。
+fn rt_zc_write_probs(dst: i64, log: i64) -> i64 {
+  let mut q = dst
+  let mut acc = log - 5
+  let mut n = 4
+  let mut remaining = 1 << log
+  let mut s = 0
+  while remaining > 0 {
+    let bits = high_bit(remaining + 1) + 1
+    let half = 1 << (bits - 1)
+    let short = half + half - 1 - (remaining + 1)
+    let v = load32(rt_z_probs + s * 4)
+    s = s + 1
+    if v < short {
+      acc = acc | v << n
+      n = n + bits - 1
+    } else {
+      if v >= half { acc = acc | (v + short) << n } else { acc = acc | v << n }
+      n = n + bits
+    }
+    if v == 0 { remaining = remaining - 1 } else { remaining = remaining - (v - 1) }
+    if v == 1 {
+      let mut zeros = 0
+      while load32(rt_z_probs + s * 4) == 1 {
+        zeros = zeros + 1
+        s = s + 1
+      }
+      while zeros >= 3 {
+        acc = acc | 3 << n
+        n = n + 2
+        zeros = zeros - 3
+      }
+      acc = acc | zeros << n
+      n = n + 2
+    }
+    while n >= 8 {
+      store8(q, acc)
+      q = q + 1
+      acc = acc >> 8
+      n = n - 8
+    }
+  }
+  if n > 0 {
+    store8(q, acc)
+    q = q + 1
+  }
+  return q
+}
+
+fn rt_zc_clear_counts(n: i64) {
+  let mut i = 0
+  while i < n {
+    store64(rt_zc_counts + i * 4, 0)
+    i = i + 2
+  }
+}
+
+// ---- リテラルを書く ----
+
+// 出現数からハフマン木を作り、文字ごとの符号の長さを rt_z_weights に入れる。
+// 一番長いものを返す。文字の種類が 1 つしかなければ 0 を返す。
+fn rt_zc_tree() -> i64 {
+  // 少ない順に並べる。
+  let nodes = rt_zc_nodes
+  let mut leaves = 0
+  let mut s = 0
+  while s < 256 {
+    let c = load32(rt_zc_counts + s * 4)
+    store8(rt_z_weights + s, 0)
+    if c > 0 {
+      let mut i = leaves
+      while i > 0 && load32(nodes + (i - 1) * 12) > c {
+        store32(nodes + i * 12, load32(nodes + (i - 1) * 12))
+        store8(rt_zc_order + i, load8(rt_zc_order + i - 1))
+        i = i - 1
+      }
+      store32(nodes + i * 12, c)
+      store8(rt_zc_order + i, s)
+      leaves = leaves + 1
+    }
+    s = s + 1
+  }
+  if leaves < 2 { return 0 }
+
+  let root = leaves * 2 - 2
+  while true {
+    // 少ないもの 2 つを 1 つにまとめることを繰り返す。まとめた節も、少ない順に並ぶ。
+    let mut a = 0      // 次の文字
+    let mut b = leaves // 次の節
+    let mut next = leaves
+    while next <= root {
+      let mut sum = 0
+      let mut i = 0
+      while i < 2 {
+        let mut pick = b
+        if a < leaves && (b >= next || load32(nodes + a * 12) <= load32(nodes + b * 12)) {
+          pick = a
+          a = a + 1
+        } else {
+          b = b + 1
+        }
+        sum = sum + load32(nodes + pick * 12)
+        store32(nodes + pick * 12 + 4, next)
+        i = i + 1
+      }
+      store32(nodes + next * 12, sum)
+      next = next + 1
+    }
+    store32(nodes + root * 12 + 8, 0)
+    let mut i = root - 1
+    while i >= 0 {
+      let parent = load32(nodes + i * 12 + 4)
+      store32(nodes + i * 12 + 8, load32(nodes + parent * 12 + 8) + 1)
+      i = i - 1
+    }
+    let longest = load32(nodes + 8) // 一番少ない文字が、一番長い
+    if longest <= RT_Z_HUF_LOG {
+      i = 0
+      while i < leaves {
+        store8(rt_z_weights + load8(rt_zc_order + i), load32(nodes + i * 12 + 8))
+        i = i + 1
+      }
+      return longest
+    }
+    i = 0 // 長すぎる。差を縮めてから作り直す
+    while i < leaves {
+      store32(nodes + i * 12, (load32(nodes + i * 12) + 1) >> 1)
+      i = i + 1
+    }
+  }
+}
+
+// 長さから符号を決め、長さを重みに直す。使う文字の番号の最大を返す。
+fn rt_zc_codes(longest: i64) -> i64 {
+  let counts = rt_z_next // 長さごとの数
+  let mut i = 0
+  while i <= RT_Z_HUF_LOG + 1 {
+    store32(counts + i * 4, 0)
+    i = i + 1
+  }
+  let mut last = 0
+  let mut s = 0
+  while s < 256 {
+    let n = load8(rt_z_weights + s)
+    if n > 0 {
+      store32(counts + n * 4, load32(counts + n * 4) + 1)
+      last = s
+    }
+    s = s + 1
+  }
+  let mut code = 0 // 長いものから順に、0 から番号を振る
+  i = longest
+  while i > 0 {
+    let n = load32(counts + i * 4)
+    store32(counts + i * 4, code)
+    code = (code + n) >> 1
+    i = i - 1
+  }
+  s = 0
+  while s <= last {
+    let n = load8(rt_z_weights + s)
+    if n > 0 {
+      let c = load32(counts + n * 4)
+      store32(counts + n * 4, c + 1)
+      store32(rt_zc_huf + s * 4, c | n << 16)
+      store8(rt_z_weights + s, longest + 1 - n)
+    }
+    s = s + 1
+  }
+  return last
+}
+
+// 重みの表を書く。最後の文字の分は書かない。続きの場所を返す。書けなければ 0。
+fn rt_zc_write_weights(dst: i64, n: i64) -> i64 {
+  let mut q = rt_zc_pack_weights(dst + 1, n)
+  if q != 0 && q - dst - 1 < (n + 1) >> 1 {
+    store8(dst, q - dst - 1)
+    return q
+  }
+  if n > 128 { return 0 }
+  store8(dst, 127 + n)
+  store8(rt_z_weights + n, 0)
+  let mut i = 0
+  q = dst + 1
+  while i < n {
+    store8(q, load8(rt_z_weights + i) << 4 | load8(rt_z_weights + i + 1))
+    q = q + 1
+    i = i + 2
+  }
+  return q
+}
+
+// 重みを FSE で縮める。続きの場所を返す。縮められなければ 0。
+fn rt_zc_pack_weights(dst: i64, n: i64) -> i64 {
+  if n < 3 { return 0 }
+  rt_zc_clear_counts(16)
+  let mut i = 0
+  let mut top = 0
+  while i < n {
+    let w = load8(rt_z_weights + i)
+    store32(rt_zc_counts + w * 4, load32(rt_zc_counts + w * 4) + 1)
+    if w > top { top = w }
+    i = i + 1
+  }
+  i = 0
+  while i <= top {
+    if load32(rt_zc_counts + i * 4) == n { return 0 } // 1 種類だけなら FSE では書けない
+    i = i + 1
+  }
+  let mut log = 6
+  if n < 32 { log = 5 }
+  rt_zc_normalize(top + 1, n, log)
+  let mut q = rt_zc_write_probs(dst, log)
+  let table = rt_z_kind(0).encode_own
+  rt_zc_build(table, log, top + 1)
+
+  // 2 つの状態を交互に使う。偶数番目は a、奇数番目は b。
+  let mut acc = 0
+  let mut bits = 0
+  i = n - 1
+  let mut a = rt_zc_first(table, load8(rt_z_weights + i))
+  let mut b = rt_zc_first(table, load8(rt_z_weights + i - 1))
+  i = i - 2
+  while i >= 0 { // a が、次に書くほうの状態
+    let e = table + 1024 + load8(rt_z_weights + i) * 16
+    let k = (a + load64(e)) >> 16
+    acc = acc | (a & ((1 << k) - 1)) << bits
+    bits = bits + k
+    let next = load16(table + ((a >> k) + load64(e + 8)) * 2)
+    a = b
+    b = next
+    while bits >= 8 {
+      store8(q, acc)
+      q = q + 1
+      acc = acc >> 8
+      bits = bits - 8
+    }
+    i = i - 1
+  }
+  // 展開側が最初に読むのは 0 番目の状態なので、それを最後に書く。
+  acc = acc | (a & ((1 << log) - 1)) << bits
+  bits = bits + log
+  acc = acc | (b & ((1 << log) - 1)) << bits
+  bits = bits + log
+  store32(q, acc | 1 << bits)
+  return q + (bits >> 3) + 1
+}
+
+// p から n 文字を、後ろから順に符号にして書く。続きの場所を返す。
+fn rt_zc_stream(p: i64, n: i64, dst: i64) -> i64 {
+  let codes = rt_zc_huf
+  let mut i = p + n
+  let mut q = dst
+  let mut acc = 0
+  let mut bits = 0
+  while i - 4 >= p {
+    i = i - 4
+    let e1 = load32(codes + load8(i + 3) * 4)
+    acc = acc | (e1 & 0xffff) << bits
+    bits = bits + (e1 >> 16)
+    let e2 = load32(codes + load8(i + 2) * 4)
+    acc = acc | (e2 & 0xffff) << bits
+    bits = bits + (e2 >> 16)
+    let e3 = load32(codes + load8(i + 1) * 4)
+    acc = acc | (e3 & 0xffff) << bits
+    bits = bits + (e3 >> 16)
+    let e4 = load32(codes + load8(i) * 4)
+    acc = acc | (e4 & 0xffff) << bits
+    bits = bits + (e4 >> 16)
+    store64(q, acc)
+    q = q + (bits >> 3)
+    acc = acc >> (bits & 56)
+    bits = bits & 7
+  }
+  while i > p {
+    i = i - 1
+    let e = load32(codes + load8(i) * 4)
+    acc = acc | (e & 0xffff) << bits
+    bits = bits + (e >> 16)
+  }
+  store64(q, acc | 1 << bits)
+  return q + (bits >> 3) + 1
+}
+
+fn rt_zc_plain_head(dst: i64, kind: i64, size: i64) -> i64 {
+  if size < 32 {
+    store8(dst, kind | size << 3)
+    return dst + 1
+  }
+  if size < 4096 {
+    store16(dst, kind | 4 | size << 4)
+    return dst + 2
+  }
+  store32(dst, kind | 12 | size << 4)
+  return dst + 3
+}
+
+fn rt_zc_raw_literals(dst: i64, size: i64) -> i64 {
+  let q = rt_zc_plain_head(dst, 0, size)
+  copy(q, rt_z_lits, size)
+  return q + size
+}
+
+fn rt_zc_literals(dst: i64, size: i64) -> i64 {
+  let p = rt_z_lits
+  if size < 48 { return rt_zc_raw_literals(dst, size) }
+  rt_zc_clear_counts(256)
+  let mut i = 0
+  while i < size {
+    let c = rt_zc_counts + load8(p + i) * 4
+    store32(c, load32(c) + 1)
+    i = i + 1
+  }
+  let longest = rt_zc_tree()
+  if longest == 0 { // 1 種類の文字だけ
+    let q = rt_zc_plain_head(dst, 1, size)
+    store8(q, load8(p))
+    return q + 1
+  }
+  let last = rt_zc_codes(longest)
+
+  let mut bits = 10
+  let mut head = 3
+  let mut form = 0
+  if size >= 16384 {
+    bits = 18
+    head = 5
+    form = 3
+  } else if size >= 1024 {
+    bits = 14
+    head = 4
+    form = 2
+  }
+  let start = dst + head
+  let mut q = rt_zc_write_weights(start, last)
+  if q == 0 { return rt_zc_raw_literals(dst, size) }
+  if form == 0 {
+    q = rt_zc_stream(p, size, q)
+  } else { // 4 本に分けて書く
+    let jump = q
+    let part = (size + 3) >> 2
+    q = q + 6
+    i = 0
+    while i < 4 {
+      let from = q
+      let mut n = part
+      if i == 3 { n = size - part * 3 }
+      q = rt_zc_stream(p + part * i, n, q)
+      if i < 3 { store16(jump + i * 2, q - from) }
+      i = i + 1
+    }
+  }
+  if q - dst >= size { return rt_zc_raw_literals(dst, size) }
+  // ヘッダーは最大 5 バイトで、8 バイト書くと本体を壊すため、分けて書く。
+  let v = 2 | form << 2 | size << 4 | (q - start) << (4 + bits)
+  store16(dst, v)
+  store8(dst + 2, v >> 16)
+  if head > 3 { store8(dst + 3, v >> 24) }
+  if head > 4 { store8(dst + 4, v >> 32) }
+  return q
+}
+
+// ---- シーケンスを書く ----
+
+// 種類 i の値をどの表で書くかを決め、必要なら表も書く。
+// 続きの場所を返し、選んだ方法を rt_zc_mode に入れる。
+fn rt_zc_choose(i: i64, dst: i64, count: i64) -> i64 {
+  let mut k = rt_z_kind(i)
+  rt_zc_clear_counts(54)
+  let mut top = 0
+  let mut n = 0
+  while n < count {
+    let c = load8(k.codes + n)
+    store32(rt_zc_counts + c * 4, load32(rt_zc_counts + c * 4) + 1)
+    if c > top { top = c }
+    n = n + 1
+  }
+  if load32(rt_zc_counts + top * 4) == count && count > 2 { // 全部が同じ値
+    n = 0
+    while n < top {
+      store32(rt_z_probs + n * 4, 1)
+      n = n + 1
+    }
+    store32(rt_z_probs + top * 4, 2)
+    rt_zc_build(k.encode_own, 0, top + 1)
+    k.encode = k.encode_own
+    k.encode_log = 0
+    rt_zc_mode = 1
+    store8(dst, top)
+    return dst + 1
+  }
+  if count < RT_ZC_OWN_TABLE { // 少なければ、表を付けるだけ損をする
+    k.encode = k.encode_preset
+    k.encode_log = k.preset_log
+    rt_zc_mode = 0
+    return dst
+  }
+  let mut log = high_bit(count) - 1
+  if log > k.max_log { log = k.max_log }
+  if log < 6 { log = 6 }
+  rt_zc_normalize(top + 1, count, log)
+  rt_zc_build(k.encode_own, log, top + 1)
+  k.encode = k.encode_own
+  k.encode_log = log
+  rt_zc_mode = 2
+  return rt_zc_write_probs(dst, log)
+}
+
+const RT_ZC_OWN_TABLE = 32
+
+global rt_zc_mode: i64
+
+fn rt_zc_sequences(dst: i64) -> i64 {
+  let count = rt_zc_count
+  let mut q = dst
+  if count < 128 {
+    store8(q, count)
+    q = q + 1
+  } else if count < 0x7f00 {
+    store8(q, (count >> 8) + 128)
+    store8(q + 1, count)
+    q = q + 2
+  } else {
+    store8(q, 255)
+    store16(q + 1, count - 0x7f00)
+    q = q + 3
+  }
+  if count == 0 { return q }
+
+  let kl = rt_z_kind(0)
+  let ko = rt_z_kind(1)
+  let km = rt_z_kind(2)
+  let mut i = 0
+  while i < count {
+    let e = rt_zc_seqs + i * 12
+    let lit = load32(e)
+    let size = load32(e + 4) - 3
+    if lit < 64 { store8(kl.codes + i, load8(rt_zc_ll_codes + lit)) } else { store8(kl.codes + i, high_bit(lit) + 19) }
+    if size < 128 { store8(km.codes + i, load8(rt_zc_ml_codes + size)) } else { store8(km.codes + i, high_bit(size) + 36) }
+    store8(ko.codes + i, high_bit(load32(e + 8)))
+    i = i + 1
+  }
+  let modes = q
+  q = rt_zc_choose(0, q + 1, count)
+  let mut mode = rt_zc_mode << 6
+  q = rt_zc_choose(1, q, count)
+  mode = mode | rt_zc_mode << 4
+  q = rt_zc_choose(2, q, count)
+  store8(modes, mode | rt_zc_mode << 2)
+  return rt_zc_sequence_bits(q, count)
+}
+
+// 最後のシーケンスから順に書く。
+fn rt_zc_sequence_bits(dst: i64, count: i64) -> i64 {
+  let kl: RtZKind = at(rt_z_kinds)
+  let ko: RtZKind = at(rt_z_kinds + 96)
+  let km: RtZKind = at(rt_z_kinds + 192)
+  let mut i = count - 1
+  let mut ls = rt_zc_first(kl.encode, load8(kl.codes + i))
+  let mut os = rt_zc_first(ko.encode, load8(ko.codes + i))
+  let mut ms = rt_zc_first(km.encode, load8(km.codes + i))
+  let mut q = dst
+  let mut acc = 0
+  let mut bits = 0
+  while true {
+    let e = rt_zc_seqs + i * 12
+    let lc = load8(kl.codes + i) * 4
+    let mc = load8(km.codes + i) * 4
+    let oc = load8(ko.codes + i)
+    acc = acc | (load32(e) - load32(rt_z_ll_base + lc)) << bits
+    bits = bits + load32(rt_z_ll_bits + lc)
+    acc = acc | (load32(e + 4) - load32(rt_z_ml_base + mc)) << bits
+    bits = bits + load32(rt_z_ml_bits + mc)
+    store64(q, acc)
+    q = q + (bits >> 3)
+    acc = acc >> (bits & 56)
+    bits = bits & 7
+    acc = acc | (load32(e + 8) - (1 << oc)) << bits
+    bits = bits + oc
+    if i == 0 { break }
+    store64(q, acc)
+    q = q + (bits >> 3)
+    acc = acc >> (bits & 56)
+    bits = bits & 7
+
+    i = i - 1
+    let oe = ko.encode + 1024 + load8(ko.codes + i) * 16
+    let on = (os + load64(oe)) >> 16
+    acc = acc | (os & ((1 << on) - 1)) << bits
+    bits = bits + on
+    os = load16(ko.encode + ((os >> on) + load64(oe + 8)) * 2)
+    let me = km.encode + 1024 + load8(km.codes + i) * 16
+    let mn = (ms + load64(me)) >> 16
+    acc = acc | (ms & ((1 << mn) - 1)) << bits
+    bits = bits + mn
+    ms = load16(km.encode + ((ms >> mn) + load64(me + 8)) * 2)
+    let le = kl.encode + 1024 + load8(kl.codes + i) * 16
+    let ln = (ls + load64(le)) >> 16
+    acc = acc | (ls & ((1 << ln) - 1)) << bits
+    bits = bits + ln
+    ls = load16(kl.encode + ((ls >> ln) + load64(le + 8)) * 2)
+    store64(q, acc)
+    q = q + (bits >> 3)
+    acc = acc >> (bits & 56)
+    bits = bits & 7
+  }
+  store64(q, acc)
+  q = q + (bits >> 3)
+  acc = acc >> (bits & 56)
+  bits = bits & 7
+  acc = acc | (ms & ((1 << km.encode_log) - 1)) << bits
+  bits = bits + km.encode_log
+  acc = acc | (os & ((1 << ko.encode_log) - 1)) << bits
+  bits = bits + ko.encode_log
+  acc = acc | (ls & ((1 << kl.encode_log) - 1)) << bits
+  bits = bits + kl.encode_log
+  store64(q, acc | 1 << bits)
+  return q + (bits >> 3) + 1
+}
+
+// ---- 同じ並びを探す ----
+
+// a と b から先が、何バイト同じかを数える。b は end まで。
+fn rt_zc_same(a: i64, b: i64, end: i64) -> i64 {
+  let mut n = 0
+  while b + n + 8 <= end {
+    let x = load64(a + n) ^ load64(b + n)
+    if x != 0 { return n + (low_bit(x) >> 3) }
+    n = n + 8
+  }
+  while b + n < end && load8(a + n) == load8(b + n) { n = n + 1 }
+  return n
+}
+
+global rt_zc_lit: i64 // リテラルを次に書く場所
+
+fn rt_zc_emit(from: i64, lit_len: i64, size: i64, offset_value: i64) {
+  copy(rt_zc_lit, from, lit_len)
+  rt_zc_lit = rt_zc_lit + lit_len
+  let e = rt_zc_seqs + rt_zc_count * 12
+  store32(e, lit_len)
+  store32(e + 4, size)
+  store32(e + 8, offset_value)
+  rt_zc_count = rt_zc_count + 1
+}
+
+fn rt_zc_slot(v: i64) -> i64 { // 8 バイトのうち、先頭の 5 バイトから目印を作る
+  return rt_zc_hash + shift_right(wrap_mul(v << 24, 889523592379), 51) * 4
+}
+
+// start から end までを、リテラルとシーケンスに分ける。src は全体の先頭。
+fn rt_zc_find(src: i64, start: i64, end: i64) {
+  rt_zc_lit = rt_z_lits
+  rt_zc_count = 0
+  let zero = src - rt_zc_base // 目印の表に入れる位置から、場所を求める
+  let stop = end - 12
+  let mut anchor = start // ここから先は、まだリテラルにしていない
+  let mut p = start
+  while p < stop {
+    let v = load64(p)
+    let slot = rt_zc_slot(v)
+    let mut from = zero + load32(slot)
+    store32(slot, p - zero)
+    let mut size = 0
+    if p + 1 - src >= rt_z_rep1 && load32(p + 1) == load32(p + 1 - rt_z_rep1) {
+      // 1 つ先が、直前と同じ距離で一致する。距離を書かなくて済むので、一番得。
+      p = p + 1
+      size = 4 + rt_zc_same(p + 4 - rt_z_rep1, p + 4, end)
+      rt_zc_emit(anchor, p - anchor, size, 1)
+    } else if from >= src && load32(from) == v & 0xffffffff {
+      size = 4 + rt_zc_same(from + 4, p + 4, end)
+      while p > anchor && from > src && load8(p - 1) == load8(from - 1) { // 手前にも伸ばす
+        p = p - 1
+        from = from - 1
+        size = size + 1
+      }
+      rt_z_rep3 = rt_z_rep2
+      rt_z_rep2 = rt_z_rep1
+      rt_z_rep1 = p - from
+      rt_zc_emit(anchor, p - anchor, size, p - from + 3)
+    } else {
+      p = p + 1 + ((p - anchor) >> 8) // 見つからない所では、だんだん大股に進む
+      continue
+    }
+    p = p + size
+    anchor = p
+    if p < stop {
+      store32(rt_zc_slot(load64(p - 2)), p - 2 - zero)
+      // 直後が、1 つ前の距離で一致することも多い。
+      while p < stop && p - src >= rt_z_rep2 && load32(p) == load32(p - rt_z_rep2) {
+        size = 4 + rt_zc_same(p + 4 - rt_z_rep2, p + 4, end)
+        let other = rt_z_rep2
+        rt_z_rep2 = rt_z_rep1
+        rt_z_rep1 = other
+        store32(rt_zc_slot(load64(p)), p - zero)
+        rt_zc_emit(p, 0, size, 1)
+        p = p + size
+        anchor = p
+      }
+    }
+  }
+  copy(rt_zc_lit, anchor, end - anchor)
+  rt_zc_lit = rt_zc_lit + (end - anchor)
+}
+
+// src の size バイト (262144 まで) を圧縮して rt_zc_out に置き、長さを返す。
+fn rt_zstd(src: i64, size: i64) -> i64 {
+  let mut q = rt_zc_out
+  store32(q, RT_Z_MAGIC)
+  if size < 256 {
+    store8(q + 4, 32)
+    store8(q + 5, size)
+    q = q + 6
+  } else if size < 65792 {
+    store8(q + 4, 32 | 64)
+    store16(q + 5, size - 256)
+    q = q + 7
+  } else {
+    store8(q + 4, 32 | 128)
+    store32(q + 5, size)
+    q = q + 9
+  }
+  rt_z_rep1 = 1
+  rt_z_rep2 = 4
+  rt_z_rep3 = 8
+
+  let end = src + size
+  let mut p = src
+  let mut last = 0
+  while last == 0 {
+    let mut n = end - p
+    if n > RT_Z_BLOCK { n = RT_Z_BLOCK } else { last = 1 }
+    let rep1 = rt_z_rep1
+    let rep2 = rt_z_rep2
+    let rep3 = rt_z_rep3
+    rt_zc_find(src, p, p + n)
+    let body = q + 3
+    let body_end = rt_zc_sequences(rt_zc_literals(body, rt_zc_lit - rt_z_lits))
+    let packed = body_end - body
+    let mut head = last | 4 | packed << 3
+    q = body_end
+    if packed >= n { // 縮まなかったので、そのまま入れる
+      head = last | n << 3
+      copy(body, p, n)
+      q = body + n
+      rt_z_rep1 = rep1
+      rt_z_rep2 = rep2
+      rt_z_rep3 = rep3
+    }
+    store16(body - 3, head)
+    store8(body - 1, head >> 16)
+    p = p + n
+  }
+  rt_zc_base = rt_zc_base + size
+  if rt_zc_base > 2000000000 { // 目印の表に入りきらなくなる前に、消してやり直す
+    let mut i = 0
+    while i < RT_ZC_HASH {
+      store32(rt_zc_hash + i * 4, 0)
+      i = i + 1
+    }
+    rt_zc_base = 1
+  }
+  return q - rt_zc_out
+}
