@@ -24,6 +24,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"zuno/bench/pmu"
 )
 
 const conns = 64
@@ -73,6 +75,7 @@ func check(err error) {
 
 type result struct {
 	rps, user, sys, p50, p99, p999 float64
+	pmu                            pmu.Values // 1 リクエストあたり。読めないマシンでは 0
 }
 
 func main() {
@@ -137,6 +140,13 @@ func main() {
 			fmt.Printf("%-12s %10.0f %14.2f %14.2f %8.0f %8.0f %8.0f\n", filepath.Base(path),
 				m(func(r result) float64 { return r.rps }), m(func(r result) float64 { return r.user }), m(func(r result) float64 { return r.sys }),
 				m(func(r result) float64 { return r.p50 }), m(func(r result) float64 { return r.p99 }), m(func(r result) float64 { return r.p999 }))
+			var v pmu.Values
+			for i := range v {
+				v[i] = m(func(r result) float64 { return r.pmu[i] })
+			}
+			if v[0] > 0 {
+				fmt.Printf("  %s\n", v.Line())
+			}
 		}
 	}
 	fmt.Printf("\nメモリ (RSS, KiB)\n%-12s %10s %10s %16s %12s\n", "", "起動直後", "負荷の後", fmt.Sprintf("+%d 接続", *idle), "起動 ms")
@@ -165,6 +175,8 @@ func run(pid int, w workload) result {
 		check(err)
 		open[i] = c
 	}
+	counters, _ := pmu.Open(pid)
+	defer counters.Close()
 	u0, s0 := cpu(pid)
 	begin := time.Now()
 	deadline := begin.Add(time.Duration(*seconds * float64(time.Second)))
@@ -195,11 +207,15 @@ func run(pid int, w workload) result {
 	wg.Wait()
 	elapsed := time.Since(begin).Seconds()
 	u1, s1 := cpu(pid)
+	inside := counters.Read()
 	all := slices.Concat(lat...)
 	slices.Sort(all)
 	n := float64(len(all))
 	at := func(q float64) float64 { return all[int(q*n)] }
-	return result{n / elapsed, (u1 - u0) / n * 1e6, (s1 - s0) / n * 1e6, at(0.5), at(0.99), at(0.999)}
+	for i := range inside {
+		inside[i] /= n
+	}
+	return result{n / elapsed, (u1 - u0) / n * 1e6, (s1 - s0) / n * 1e6, at(0.5), at(0.99), at(0.999), inside}
 }
 
 // withIdle は、1 回ずつリクエストを送った後で待っている接続を増やし、メモリを測る。

@@ -1,0 +1,33 @@
+# 本物の x86-64 で zuno と Go を比べる。
+# 共有の資源を無駄に使わないように、手動でだけ動かし、計測は短くする。
+name: measure
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 1 回の計測時間 (秒)
+        default: "0.5"
+      rounds:
+        description: 繰り返す回数
+        default: "3"
+permissions:
+  contents: read
+concurrency: measure
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: マシンの素性
+        run: |
+          go build -o /tmp/probe ./bench/probe
+          sudo taskset -c 0 /tmp/probe
+      - name: CPU だけの API を比べる
+        env:
+          SECONDS_EACH: ${{ inputs.seconds }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: bench/run.sh -t "$SECONDS_EACH" -n "$ROUNDS"
