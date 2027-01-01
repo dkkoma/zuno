@@ -173,10 +173,21 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	with := func(list []string, more ...string) string {
 		return strings.Join(append(append([]string{}, list...), more...), ", ")
 	}
+	// 引数と等しい行だけが届くので、その項目は送らせずに、引数の値を使う。
+	// 文字列は、比べ方の決まりによって違う文字が等しくなりうるので、対象にしない。
+	known := map[*syntax.Field]bool{}
+	for _, f := range q.Same {
+		known[f] = !f.Expr.Opt && (f.Expr.Name == "i64" || f.Expr.Name == "i32")
+	}
 	size := 0
 	for _, f := range t.Fields {
-		columns = append(columns, quote(f.Name))
+		if !known[f] {
+			columns = append(columns, quote(f.Name))
+		}
 		size += words(f) * 8
+	}
+	if columns == nil { // 行があるかどうかだけを調べる
+		columns = []string{"1"}
 	}
 	// lock した行なら、もう確保しているものを使う。2 つに分かれると、片方の変更が消える。
 	byKey := len(q.Same) == t.Keys && q.Same[0] == keys[0]
@@ -215,7 +226,9 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 
 	fill := func(indent string) {
 		for _, f := range t.Fields {
-			if f.Expr.Opt {
+			if known[f] {
+				g.p("%sv.%[2]s = k_%[2]s", indent, f.Name)
+			} else if f.Expr.Opt {
 				g.p("%sif rt_db_null() { v.%[2]s = none } else { v.%[2]s = rt_db_%[3]s() }", indent, f.Name, f.Expr.Name)
 			} else {
 				g.p("%sv.%s = rt_db_%s()", indent, f.Name, f.Expr.Name)
