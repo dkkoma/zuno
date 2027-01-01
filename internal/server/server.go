@@ -105,15 +105,23 @@ func Generate(file *syntax.File) (string, error) {
 		// 前半は決まった文字なので、コンパイル時につなげておく。
 		g.p("fn rt_event_%s(v: %s) {", e.Name, e.Name)
 		g.p("  rt_log_begin(%q)", `{"event":"`+e.Name+`","id":"`)
-		g.p("  %s", g.write(t, "v"))
+		g.p("  %s", g.write(t, "v", false))
 		g.p("  rt_log_end()")
 		g.p("}")
 	}
 	g.route(paths)
 	for i, t := range file.Tables {
-		if !t.Master {
-			g.table(i, t)
+		if t.Master {
+			continue
 		}
+		size := 0
+		for _, f := range t.Fields {
+			size += 3*len(quote(f.Name)) + 100
+		}
+		if size > sqlMargin {
+			return "", syntax.Errorf(t.Pos, "%s の項目が多すぎます", t.Name)
+		}
+		g.table(i, t)
 	}
 	g.p("fn rt_save_row(table: i64, p: i64) {")
 	for i, t := range file.Tables {
@@ -263,7 +271,7 @@ func (g *generator) endpoint(i int, api *syntax.API, db, tx bool) {
 		g.p("  %s", call)
 	} else {
 		g.p("  let r = %s", call)
-		reply = g.write(api.Result, "r")
+		reply = g.write(api.Result, "r", false)
 	}
 	if db {
 		g.p("  rt_db_reply()")
@@ -508,69 +516,158 @@ func (g *generator) reader(n int, t *syntax.TypeExpr) {
 	g.p("}")
 }
 
-// write は、型 t の値を JSON で書く文を返す。
-func (g *generator) write(t *syntax.TypeExpr, value string) string {
+// ---- JSON を書く ----
+//
+// 数や記号の長さは、コンパイルのときに最大が分かる。分からないのは、文字列とリストだけ。
+// そこで、次の文字列かリストまでに書く分をまとめて 1 回だけ、空きがあるかを調べる。
+
+// sqlMargin は、1 つの SQL の、文字列の値を除いた長さの上限。mysql.zn の RT_SQL_MARGIN より小さくする。
+const sqlMargin = 60000
+
+// fixedMax より長くなりうる型は、まとめて調べない。
+const fixedMax = 4096
+
+// scratch は、数を書くときに、後ろに使う作業場所。
+const scratch = 64
+
+// fixed は、型 t の値の JSON が、必ず収まる長さを返す。文字列やリストを含むなら ok は false。
+func (g *generator) fixed(t *syntax.TypeExpr) (size int, ok bool) {
 	if t.Opt {
-		key := t.String()
-		if _, ok := g.writers[key]; !ok {
-			g.writers[key] = len(g.writers)
-			n := g.writers[key]
-			g.queue = append(g.queue, func() {
-				g.p("fn rt_write_%d(v: %s) {", n, t)
-				g.p("  if v == none {")
-				g.p("    rt_put(\"null\")")
-				g.p("    return")
-				g.p("  }")
-				g.p("  let x = v else fail Internal")
-				g.p("  %s", g.write(present(t), "x"))
-				g.p("}")
-			})
-		}
-		return fmt.Sprintf("rt_write_%d(%s)", g.writers[key], value)
+		size, ok = g.fixed(present(t))
+		return max(size, len("null")), ok
 	}
 	switch t.Name {
-	case "i64", "i32", "bool", "str", "Instant", "GameDay":
-		return fmt.Sprintf("rt_put_%s(%s)", t.Name, value)
+	case "i64":
+		return len(`"-9223372036854775808"`), true
+	case "i32":
+		return len("-2147483648"), true
+	case "bool":
+		return len("false"), true
+	case "Instant":
+		return len(`"2027-01-01T00:00:00.000Z"`), true
+	case "GameDay":
+		return len(`"2027-01-01"`), true
+	}
+	if t.Elem != nil || g.structs[t.Name] == nil {
+		return 0, false
+	}
+	fields := g.structs[t.Name].Fields
+	for _, text := range recordTexts(fields) {
+		size += len(text)
+	}
+	for _, f := range fields {
+		n, ok := g.fixed(f.Expr)
+		if !ok {
+			return 0, false
+		}
+		size += n
+	}
+	return size, size <= fixedMax
+}
+
+// write は、値を書く呼び出しを返す。raw なら、空きは調べてある。
+func (g *generator) write(t *syntax.TypeExpr, value string, raw bool) string {
+	if !t.Opt {
+		switch t.Name {
+		case "i64", "i32", "bool", "Instant", "GameDay":
+			if !raw {
+				panic("server: 空きを調べていません")
+			}
+			return fmt.Sprintf("rt_raw_%s(%s)", t.Name, value)
+		case "str":
+			return fmt.Sprintf("rt_put_str(%s)", value)
+		}
 	}
 	key := t.String()
+	if raw {
+		key = "raw " + key
+	}
 	if _, ok := g.writers[key]; !ok {
 		g.writers[key] = len(g.writers)
 		n := g.writers[key]
-		g.queue = append(g.queue, func() { g.writer(n, t) })
+		g.queue = append(g.queue, func() { g.writer(n, t, raw) })
 	}
 	return fmt.Sprintf("rt_write_%d(%s)", g.writers[key], value)
 }
 
-func (g *generator) writer(n int, t *syntax.TypeExpr) {
+// part は、値の一部を書く。終わったときに、さらに rest バイトの空きがあるようにする。
+// どの書き方も、終わったときに scratch に近い空きを残すので、rest がごく短ければ、調べ直さない。
+func (g *generator) part(indent string, t *syntax.TypeExpr, value string, rest int) {
+	if _, ok := g.fixed(t); ok {
+		g.p("%s%s", indent, g.write(t, value, true))
+	} else if t.Name == "str" && !t.Opt {
+		g.p("%srt_put_str_then(%s, %d)", indent, value, rest+2)
+	} else {
+		g.p("%s%s", indent, g.write(t, value, false))
+		if rest > 0 {
+			g.p("%srt_room(%d)", indent, rest)
+		}
+	}
+}
+
+func (g *generator) writer(n int, t *syntax.TypeExpr, raw bool) {
 	g.p("fn rt_write_%d(v: %s) {", n, t)
-	if t.Elem != nil {
-		g.p("  rt_put(\"[\")")
-		g.p("  let mut i = 0")
-		g.p("  while i < v.len {")
-		g.p("    if i > 0 {")
-		g.p("      rt_room(1)")
+	defer g.p("}")
+	size, fixed := g.fixed(t)
+	switch {
+	case t.Opt:
+		if !raw {
+			g.p("  rt_room(%d)", size+scratch)
+		}
+		g.p("  if v == none {")
+		g.p("    rt_raw(\"null\")")
+		g.p("    return")
+		g.p("  }")
+		g.p("  let x = v else fail Internal")
+		g.p("  %s", g.write(present(t), "x", fixed))
+		return
+
+	case t.Elem != nil:
+		// 長さが決まっている要素なら、全部の分を先に調べる。足りなければ、本当に超えるかを 1 つずつ調べる。
+		size, fixed := g.fixed(t.Elem)
+		size += len(",") + scratch
+		g.p("  rt_room(%d)", size)
+		g.p("  rt_raw(\"[\")")
+		if fixed {
+			g.p("  let enough = v.len * %d + %d <= rt_out_end - rt_out", size-scratch, size)
+		}
+		g.p("  let mut first = true")
+		g.p("  for x in v {")
+		if fixed {
+			g.p("    if !enough { rt_room(%d) }", size)
+		}
+		g.p("    if first { first = false } else {")
 		g.p("      store8(rt_out, ',')")
 		g.p("      rt_out = rt_out + 1")
 		g.p("    }")
-		g.p("    %s", g.write(t.Elem, "v[i]"))
-		g.p("    i = i + 1")
+		rest := size
+		if t.Elem.Elem == nil && !t.Elem.Opt && !fixed && t.Elem.Name != "str" {
+			rest = 0 // 構造体を書いた後は、カンマと ] の分は必ずある。次の構造体は、自分で調べる
+		}
+		g.part("    ", t.Elem, "x", rest)
 		g.p("  }")
-		g.p("  rt_put(\"]\")")
-		g.p("}")
+		g.p("  rt_raw(\"]\")")
 		return
 	}
+
 	// 項目名と記号は、あらかじめつなげておき、8 バイトずつ整数として書く。
 	fields := g.structs[t.Name].Fields
-	texts := []string{"{"}
-	for i, f := range fields {
-		if i > 0 {
-			texts[i] = ","
+	texts := recordTexts(fields)
+	// rest[i] は、texts[i] から、次の文字列かリストの手前までの長さ。
+	rest := make([]int, len(texts))
+	for i := len(texts) - 1; i >= 0; i-- {
+		rest[i] = len(texts[i])
+		if i == len(fields) {
+			rest[i] += scratch
+		} else if size, ok := g.fixed(fields[i].Expr); ok {
+			rest[i] += size + rest[i+1]
+		} else {
+			rest[i] += scratch
 		}
-		texts[i] += `"` + f.Name + `":`
-		texts = append(texts, "")
 	}
-	texts[len(fields)] += "}"
-	g.p("  if rt_out_end - rt_out < %d { rt_room(%d) }", len(strings.Join(texts, "")), len(strings.Join(texts, "")))
+	if !raw {
+		g.p("  rt_room(%d)", rest[0])
+	}
 	for i, text := range texts {
 		g.p("  let p%d = rt_out", i)
 		for off := 0; off < len(text); off += 8 {
@@ -582,8 +679,21 @@ func (g *generator) writer(n int, t *syntax.TypeExpr) {
 		}
 		g.p("  rt_out = p%d + %d", i, len(text))
 		if i < len(fields) {
-			g.p("  %s", g.write(fields[i].Expr, "v."+fields[i].Name))
+			g.part("  ", fields[i].Expr, "v."+fields[i].Name, rest[i+1])
 		}
 	}
-	g.p("}")
+}
+
+// recordTexts は、構造体の JSON のうち、値の前後に置く決まった文字。
+func recordTexts(fields []*syntax.Field) []string {
+	texts := []string{"{"}
+	for i, f := range fields {
+		if i > 0 {
+			texts[i] = ","
+		}
+		texts[i] += `"` + f.Name + `":`
+		texts = append(texts, "")
+	}
+	texts[len(fields)] += "}"
+	return texts
 }

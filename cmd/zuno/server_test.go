@@ -48,6 +48,110 @@ api /big (n: i32) -> { s: str } {
 }
 `
 
+// レスポンスとログと SQL の大きさの上限の前後で、正しく書くか、500 で断るかのどちらかになる。
+// 空きはまとめて調べているので、調べ忘れがあると、隣のデータが壊れる。
+func TestLimits(t *testing.T) {
+	t.Parallel()
+	const source = `
+struct Row { id: i64, name: str, n: i32?, on: bool, at: Instant?, tags: [str; ..3], day: GameDay }
+event Wrote { rows: [Row; ..5000] }
+table Note { title: str(200) key
+  n: i32 }
+api /rows (n: i32, pad: i32, tag: str) -> { rows: [Row; ..5000], end: str, last: i32 } {
+  let rows = make(n, tag)
+  return { rows, end: long(pad), last: 7 }
+}
+api /log (n: i32, tag: str) { log Wrote { rows: make(n, tag) } }
+fn make(n: i32, tag: str) -> [Row; ..5000] {
+  let mut rows: [Row; ..5000] = []
+  for i in 0..n { rows.push({ id: i, name: tag, n: i, on: false, at: none, tags: ["x", tag], day: game_day(now()) }) }
+  return rows
+}
+fn long(n: i32) -> str {
+  let mut s = ""
+  let mut piece = "z"
+  for i in 0..18 {
+    if n >> i & 1 == 1 { s = s + piece }
+    if n >> i > 1 { piece = piece + piece }
+  }
+  return s
+}
+api /ints (n: i32) -> { list: [i32; ..65536] } {
+  let mut list: [i32; ..65536] = []
+  for i in 0..n { list.push(i % 10) }
+  return { list }
+}
+api /keys (n: i32) -> { a: i64, b: i64, c: i64 } {
+  let key = long(n) + long(n)
+  let a = Note.get_all([key])
+  let b = Note.get_all([key, "x"])
+  let c = Note.get_all(["x", key])
+  return { a: a.len, b: b.len, c: c.len }
+}
+config { game_day { zone: "UTC", reset: 00:00 } }
+`
+	db := newDatabase(t, source)
+	db.sql(t, "INSERT INTO Note VALUES ('x', 1)")
+	s := startBinary(t, build(t, source), db.env("MYSQL_CONNECTIONS=2")...)
+	const limit = 262144
+	// 余白を 1 バイトずつ変えて、上限をまたぐ。名前に特別な文字を混ぜ、6 倍に伸びるものも試す。
+	for _, tag := range []string{"", "名前", "\\u0001\\\"\\n"} {
+		_, body := s.post(t, "/rows", fmt.Sprintf(`{"n":1000,"pad":0,"tag":"%s"}`, tag))
+		n := 1000 * (limit - 20000) / len(body)
+		_, body = s.post(t, "/rows", fmt.Sprintf(`{"n":%d,"pad":0,"tag":"%s"}`, n, tag))
+		ok, bad := 0, 0
+		for _, pad := range []int{0, 100, 1000, limit - len(body) - 200, limit - len(body) - 80, limit - len(body) - 20, limit - len(body) - 1, limit - len(body), limit - len(body) + 1, limit - len(body) + 10, limit - 1} {
+			status, got := s.post(t, "/rows", fmt.Sprintf(`{"n":%d,"pad":%d,"tag":"%s"}`, n, pad, tag))
+			want := strings.Replace(body, `"end":""`, `"end":"`+strings.Repeat("z", max(pad, 0))+`"`, 1)
+			switch {
+			case status == 200 && got == want && len(want) <= limit:
+				ok++
+			case status == 500 && got == `{"error":"Internal"}` && len(want) > limit-200:
+				bad++
+			default:
+				t.Errorf("%q に %d 足す: %d %d バイト、期待は %d バイト", tag, pad, status, len(got), len(want))
+			}
+		}
+		if ok < 4 || bad < 4 {
+			t.Errorf("%q: 成功 %d、失敗 %d", tag, ok, bad)
+		}
+		// 途中の行で上限を超える。
+		if status, _ := s.post(t, "/rows", fmt.Sprintf(`{"n":5000,"pad":0,"tag":"%s"}`, strings.Repeat(tag+"a", 20))); status != 500 {
+			t.Errorf("5000 行: %d", status)
+		}
+		for _, n := range []int{n - 100, n + 100, 5000} {
+			status, _ := s.post(t, "/log", fmt.Sprintf(`{"n":%d,"tag":"%s"}`, n, tag))
+			if n < 2000 && status != 200 && n != n+100 && tag == "" || status != 200 && status != 500 {
+				t.Errorf("ログ %d 行: %d", n, status)
+			}
+		}
+	}
+	// 1 つの最大は 11 文字なので、最悪なら超えるが、実際には収まる。
+	for _, n := range []int{0, 1, 20000, 65536} {
+		want := `{"list":[` + strings.TrimSuffix(strings.Repeat("0,1,2,3,4,5,6,7,8,9,", n/10+1)[:n*2], ",") + `]}`
+		if status, got := s.post(t, "/ints", fmt.Sprintf(`{"n":%d}`, n)); status != 200 || got != want {
+			t.Errorf("整数 %d 個: %d %d バイト", n, status, len(got))
+		}
+	}
+	for _, n := range []int{3, 50000, 69000, 72000, 100000, 130000, 140000, 200000, 210000, 220000, 262143} {
+		status, got := s.post(t, "/keys", fmt.Sprintf(`{"n":%d}`, n))
+		if !(status == 200 && got == `{"a":"0","b":"1","c":"1"}`) && !(status == 500 && n > 50000) {
+			t.Errorf("key %d 文字: %d %s", n, status, got)
+		}
+	}
+	if status, got := s.post(t, "/keys", `{"n":1}`); status != 200 || got != `{"a":"0","b":"1","c":"1"}` {
+		t.Errorf("最後: %d %s", status, got)
+	}
+
+	var wide strings.Builder
+	for i := range 700 {
+		fmt.Fprintf(&wide, "  c%d: i32\n", i)
+	}
+	if _, err := compileSource("a.zn", "table Wide { id: i64 key\n"+wide.String()+"}\napi /a () { }", false); err == nil || !strings.Contains(err.Error(), "1:7: Wide の項目が多すぎます") {
+		t.Error(err)
+	}
+}
+
 // 再帰がないので、関数をどこまで深く呼ぶかは、コンパイルのときに分かる。足りなければ断る。
 func TestStack(t *testing.T) {
 	t.Parallel()
@@ -153,6 +257,7 @@ func (s *server) post(t *testing.T, path, body string) (int, string) {
 }
 
 // raw は、データをそのまま送り、接続が閉じるか 300 ミリ秒静かになるまで読む。
+// 返事の後に閉じるように頼んだときは、混んでいて遅れても、閉じるまで待つ。
 func (s *server) raw(t *testing.T, parts ...string) (out string, closed bool) {
 	t.Helper()
 	conn, err := net.Dial("tcp", s.addr)
@@ -168,9 +273,13 @@ func (s *server) raw(t *testing.T, parts ...string) (out string, closed bool) {
 			t.Fatal(err)
 		}
 	}
+	wait := 300 * time.Millisecond
+	if strings.Contains(strings.Join(parts, ""), "Connection: close\r\n") {
+		wait = 10 * time.Second
+	}
 	buf := make([]byte, 1<<16)
 	for {
-		conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		conn.SetReadDeadline(time.Now().Add(wait))
 		n, err := conn.Read(buf)
 		out += string(buf[:n])
 		if err != nil {

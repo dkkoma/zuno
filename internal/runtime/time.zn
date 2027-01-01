@@ -200,14 +200,13 @@ fn rt_json_GameDay() -> GameDay {
   return day
 }
 
-fn rt_put_Instant(t: Instant) {
+fn rt_raw_Instant(t: Instant) {
   let ms: i64 = rt_ms(t)
   if !rt_valid_instant(ms) { panic("日時が 1 年から 9999 年までの範囲を超えました") }
   if rt_out_end != rt_log_end_limit {
-    rt_put_i32(ms)
+    rt_raw_i32(ms)
     return
   }
-  rt_room(26)
   store8(rt_out, '"')
   rt_put_datetime(rt_out + 1, ms, 'T')
   store16(rt_out + 24, 0x225a) // Z"
@@ -216,10 +215,9 @@ fn rt_put_Instant(t: Instant) {
 
 fn rt_ms(t: Instant) -> i64 { return t }
 
-fn rt_put_GameDay(day: GameDay) { rt_quote_date(day, '"') }
+fn rt_raw_GameDay(day: GameDay) { rt_quote_date(day, '"') }
 fn rt_sql_GameDay(day: GameDay) { rt_quote_date(day, '\'') }
 fn rt_quote_date(day: i64, quote: i64) {
-  rt_room(12)
   store8(rt_out, quote)
   rt_put_date(rt_out + 1, day)
   store8(rt_out + 11, quote)
@@ -227,7 +225,6 @@ fn rt_quote_date(day: i64, quote: i64) {
 }
 
 fn rt_sql_Instant(t: Instant) {
-  rt_room(25)
   store8(rt_out, '\'')
   rt_put_datetime(rt_out + 1, t, ' ')
   store8(rt_out + 24, '\'')

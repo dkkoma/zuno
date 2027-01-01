@@ -1172,7 +1172,7 @@ func (g *gen) callFn(name string, args ...syntax.Expr) {
 
 func (g *gen) call(x *syntax.Call) {
 	if text, ok := putLiteral(x); ok {
-		g.putLiteral(x.Pos, text)
+		g.putLiteral(x.Pos, text, x.Name == "rt_put")
 		return
 	}
 	if x.Func != nil {
@@ -1336,7 +1336,7 @@ func (g *gen) call(x *syntax.Call) {
 
 // putLiteral は、決まった文字列を書く呼び出しか。
 func putLiteral(x *syntax.Call) (string, bool) {
-	if x.Name != "rt_put" || x.Func == nil {
+	if x.Name != "rt_put" && x.Name != "rt_raw" || x.Func == nil {
 		return "", false
 	}
 	lit, ok := x.Args[0].(*syntax.StringLit)
@@ -1348,13 +1348,15 @@ func putLiteral(x *syntax.Call) (string, bool) {
 
 // putLiteral は、決まった文字列をレスポンスやログに書く。関数を呼ばず、16 バイトか 8 バイトずつ直接書く。
 // rax と rcx しか使わない。最後は余分に書くことがあるが、バッファの後ろには余白がある。
-func (g *gen) putLiteral(pos syntax.Pos, text string) {
+func (g *gen) putLiteral(pos syntax.Pos, text string, check bool) {
 	n := len(text)
 	g.op("mov rax, [rip + g_rt_out]")
-	g.op("mov rcx, [rip + g_rt_out_end]")
-	g.op("sub rcx, rax")
-	g.op("cmp rcx, %d", n)
-	g.op("jl %s", g.trap(pos, "レスポンスかログの大きさの上限を超えました"))
+	if check {
+		g.op("mov rcx, [rip + g_rt_out_end]")
+		g.op("sub rcx, rax")
+		g.op("cmp rcx, %d", n)
+		g.op("jl %s", g.trap(pos, "レスポンスかログの大きさの上限を超えました"))
+	}
 	if n <= 16 {
 		for off := 0; off < n; off += 8 {
 			var word uint64

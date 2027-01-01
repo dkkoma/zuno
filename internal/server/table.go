@@ -164,7 +164,7 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	keys := t.Fields[:t.Keys]
 	name := strings.TrimPrefix(q.Func, "rt_")
 	lock := q.Lock()
-	put := func(text string) { g.p("  rt_put(%q)", text) }
+	put := func(text string) { g.p("  rt_raw(%q)", text) }
 	var params, args, columns []string
 	for _, f := range q.Args() {
 		typ := f.Expr.Name
@@ -214,9 +214,10 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		if f == q.In {
 			put(map[bool]string{true: " WHERE ", false: " AND "}[i == 0] + quote(f.Name) + " IN (")
 			g.p("  let size = load64(k_%s)", f.Name)
-			g.p("  if size == 0 { rt_put(\"NULL\") }") // どの行とも等しくない
+			g.p("  if size == 0 { rt_raw(\"NULL\") }") // どの行とも等しくない
 			g.p("  for i in 0..size {")
-			g.p("    if i > 0 { rt_put(\",\") }")
+			g.p("    rt_room(%d)", scratch)
+			g.p("    if i > 0 { rt_raw(\",\") }")
 			switch at := fmt.Sprintf("k_%s + 8 + i * %d", f.Name, words(f)*8); f.Expr.Name {
 			case "str":
 				g.p("    rt_sql_str(make_str(load64(%[1]s), load64(%[1]s + 8)))", at)
@@ -226,6 +227,7 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 				g.p("    rt_sql_%s(load64(%s))", f.Expr.Name, at)
 			}
 			g.p("  }")
+			g.p("  rt_room(RT_SQL_MARGIN)")
 			put(")")
 			continue
 		}
@@ -245,7 +247,7 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		if q.In == nil { // get_all は、リストの長さより多くならない
 			put(" LIMIT ")
 			// list は、上限を超えていないかを知るために、1 行多く読む。
-			g.p("  rt_put_i32(limit%s)", map[bool]string{true: " + 1"}[q.Kind == "list"])
+			g.p("  rt_raw_i32(limit%s)", map[bool]string{true: " + 1"}[q.Kind == "list"])
 		}
 	}
 	if lock {
@@ -320,10 +322,10 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 // table は、テーブル 1 つ分の操作を、SQL を送る関数として作る。
 func (g *generator) table(id int, t *syntax.Table) {
 	keys, values := t.Fields[:t.Keys], t.Fields[t.Keys:]
-	put := func(indent, text string) { g.p("%srt_put(%q)", indent, text) }
+	put := func(indent, text string) { g.p("%srt_raw(%q)", indent, text) }
 	value := func(indent string, f *syntax.Field, expr string) {
 		if f.Expr.Opt {
-			g.p("%sif %s == none { rt_put(\"NULL\") } else {", indent, expr)
+			g.p("%sif %s == none { rt_raw(\"NULL\") } else {", indent, expr)
 			g.p("%s  let x_%s = %s else fail Internal", indent, f.Name, expr)
 			g.p("%s  rt_sql_%s(x_%s)", indent, f.Expr.Name, f.Name)
 			g.p("%s}", indent)
@@ -507,7 +509,7 @@ func (g *generator) table(id int, t *syntax.Table) {
 		g.p("  let mut first = true")
 		for _, f := range values {
 			g.p("  if %s {", differs(f))
-			g.p("    if !first { rt_put(\",\") }")
+			g.p("    if !first { rt_raw(\",\") }")
 			g.p("    first = false")
 			put("    ", quote(f.Name)+"=")
 			value("    ", f, "v."+f.Name)

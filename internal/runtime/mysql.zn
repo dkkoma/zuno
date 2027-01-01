@@ -14,6 +14,7 @@ const RT_EINPROGRESS = 115
 
 const RT_ONCE_MARK = -1    // 冪等キーを登録する文の印
 const RT_LIMIT_MARK = 0x100000000 // 名前の長さに混ぜて、値の範囲を外れたときの名前だと表す印
+const RT_SQL_MARGIN = 65536 // 文字列を書いた後に、必ず残しておく空き
 const RT_SQL_LOW = 1150000 // 残りがこれより少なければ先に送る。最大のレスポンスとログを 16 進にした分より大きい
 
 global rt_mysql_addr: i64 // 接続先。OS に渡す形
@@ -448,6 +449,7 @@ fn rt_sql_next(fail_name: str) {
     rt_put("BEGIN")
   }
   rt_sql_mark(fail_name)
+  if w.grouped { rt_room(RT_SQL_MARGIN) }
 }
 
 // ---- 続けて書く行を、1 つの INSERT にまとめる ----
@@ -523,17 +525,19 @@ fn rt_lock_sent() -> bool {
   return sent != 0
 }
 
-fn rt_sql_i64(v: i64) { rt_put_i32(v) }
-fn rt_sql_i32(v: i64) { rt_put_i32(v) }
-fn rt_sql_bool(v: bool) { if v { rt_put("1") } else { rt_put("0") } }
+// 文の始まりと、文字列の後には、いつも RT_SQL_MARGIN 以上の空きがある。1 つの文の中の、文字列以外を
+// 全部足しても、これより短い (server/table.go が確かめる)。だから、数や記号を書くときは調べない。
+fn rt_sql_i64(v: i64) { rt_raw_i32(v) }
+fn rt_sql_i32(v: i64) { rt_raw_i32(v) }
+fn rt_sql_bool(v: bool) { if v { rt_raw("1") } else { rt_raw("0") } }
 fn rt_sql_str(s: str) {
-  rt_put("_utf8mb4 ")
+  rt_raw("_utf8mb4 ")
   rt_sql_hex(str_ptr(s), s.len)
 }
 
 // X'e589a3' の形で書く。
 fn rt_sql_hex(p: i64, size: i64) {
-  rt_room(size * 2 + 20)
+  rt_room(size * 2 + 20 + RT_SQL_MARGIN)
   let q = rt_out
   store16(q, 0x2758) // X'
   hex(q + 2, p, size)

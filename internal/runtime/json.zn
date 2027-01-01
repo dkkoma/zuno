@@ -406,8 +406,24 @@ fn rt_put(s: str) {
 }
 
 fn rt_put_i32(n: i64) {
+  rt_room(48)
+  rt_raw_i32(n)
+}
+
+fn rt_put_i64(n: i64) {
+  rt_room(49)
+  rt_raw_i64(n)
+}
+
+// rt_raw で始まるものは、空きを調べずに書く。呼ぶ側が、これから書く決まった長さの分を、
+// まとめて調べておく (server.go の writer)。数は、後ろに最大 49 バイトの作業場所も使う。
+fn rt_raw(s: str) {
+  copy(rt_out, str_ptr(s), s.len)
+  rt_out = rt_out + s.len
+}
+
+fn rt_raw_i32(n: i64) {
   if n >= 0 && n < 10000 { // 小さい数が多いので、桁数を先に調べて、その場に書く
-    rt_room(4)
     let p = rt_out
     if n < 10 {
       store8(p, '0' + n)
@@ -433,7 +449,6 @@ fn rt_put_i32(n: i64) {
     rt_out = p + 4
     return
   }
-  rt_room(48)
   // 桁数は変換するまで分からないので、後ろに詰めて書いてから前へ動かす。最長でも 20 文字。
   let p = rt_out
   let start = rt_format_i64(p + 24, n)
@@ -445,8 +460,7 @@ fn rt_put_i32(n: i64) {
 
 // i64 は文字列にして送る。Godot の JSON は数値を float にするため、
 // 2^53 を超える ID などが壊れてしまう。
-fn rt_put_i64(n: i64) {
-  rt_room(49)
+fn rt_raw_i64(n: i64) {
   let p = rt_out
   store8(p, '"')
   let start = rt_format_i64(p + 25, n)
@@ -458,8 +472,8 @@ fn rt_put_i64(n: i64) {
   rt_out = p + size + 2
 }
 
-fn rt_put_bool(b: bool) {
-  if b { rt_put("true") } else { rt_put("false") }
+fn rt_raw_bool(b: bool) {
+  if b { rt_raw("true") } else { rt_raw("false") }
 }
 
 fn rt_escaped_len(p: i64, size: i64) -> i64 {
@@ -477,10 +491,13 @@ fn rt_escaped_len(p: i64, size: i64) -> i64 {
   return total
 }
 
-fn rt_put_str(s: str) {
+fn rt_put_str(s: str) { rt_put_str_then(s, 2) }
+
+// 文字列を書く。その後に続く分も、一緒に空きを確かめる。rest は、前後の " の 2 バイトと、続く分の合計。
+fn rt_put_str_then(s: str, rest: i64) {
   let p = str_ptr(s)
   // 1 文字が最大 6 文字 (\u001f) になる。その分の空きがなければ、正確に数える。
-  if s.len * 6 + 2 > rt_out_end - rt_out { rt_room(rt_escaped_len(p, s.len) + 2) }
+  if wrap_add(wrap_mul(s.len, 6), rest) > wrap_sub(rt_out_end, rt_out) { rt_room(rt_escaped_len(p, s.len) + rest) }
   let mut q = rt_out
   store8(q, '"')
   q = q + 1
