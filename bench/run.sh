@@ -12,7 +12,7 @@ mkdir -p "$out"
 go run ./cmd/zuno build bench/bench.zn >/dev/null
 mv build/bench "$out/zuno"
 export CGO_ENABLED=0 GOOS=linux
-GOARCH=amd64 go build -ldflags='-s -w' -o "$out/" ./bench/go-net ./bench/go-epoll
+GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$out/" ./bench/go-net ./bench/go-epoll
 GOARCH=$(go env GOHOSTARCH) go build -o "$out/load" ./bench/load
 docker run --rm --ulimit nofile=60000 --cap-add PERFMON --security-opt seccomp=unconfined -v "$PWD/$out:/b:ro" zuno-tools:1 \
   sh -c 'exec taskset -c 1-$(($(nproc) - 1)) /b/load "$@"' load "$@" /b/zuno /b/go-net /b/go-epoll
