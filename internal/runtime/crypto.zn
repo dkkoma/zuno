@@ -1,0 +1,253 @@
+// SHA-256、HMAC、認証トークン。
+//
+// 注意: 暗号の実装は専門家の確認を受けていない。実用にする前に必ず受けること。
+//
+// トークンは、サーバーが「このプレイヤーは、この時刻まで有効」と書いて印を押した札。
+//   [鍵の番号 1][期限 7][プレイヤーの ID 8][印 32] の 48 バイトを、64 文字にしたもの。
+// 印 (HMAC) は、鍵を知らないと作れない。サーバーは印を計算し直して比べるだけなので、
+// データベースを見ずに確かめられる。その代わり、期限が来るまで取り消せない。
+
+global rt_sha_fast: bool    // CPU に専用の命令があるか
+global rt_sha_k: i64       // SHA-256 の定数 64 個
+global rt_sha_init: i64    // SHA-256 の最初の状態
+global rt_sha_buf: i64     // 端数を詰めるブロック (2 つ分)
+global rt_sha_pad: i64     // 端数の後ろに付ける、0x80 と 127 個の 0
+global rt_sha_mac: i64     // トークンの印の計算に使うブロック (2 つ分)
+global rt_sha_state: i64   // 計算中の状態
+global rt_base64: i64      // base64 の文字 -> 値。使えない文字は 255
+global rt_token: i64       // トークンの中身を置く 48 バイト
+global rt_token_mac: i64   // 計算した印を置く 32 バイト
+global rt_token_keys: i64  // 鍵。[あるか 8][内側の状態 32][外側の状態 32] が 256 個
+global rt_token_key: i64   // 新しいトークンに使う鍵の番号。鍵がなければ -1
+
+global rt_bearer: i64      // 届いたトークンの場所。なければ 0
+global rt_bearer_len: i64
+global rt_player: i64      // 確かめたプレイヤーの ID
+global rt_has_player: bool
+
+fn rt_hex_digit(c: i64) -> i64 {
+  if rt_is_digit(c) { return c - '0' }
+  let lower = c | 32
+  if lower >= 'a' && lower <= 'f' { return lower - 'a' + 10 }
+  return -1
+}
+
+fn rt_crypto_init() {
+  rt_sha_fast = cpu_has_sha()
+  rt_sha_k = alloc(256)
+  rt_sha_init = alloc(32)
+  rt_sha_buf = alloc(128)
+  rt_sha_pad = alloc(128)
+  rt_z_fill(rt_sha_pad, 0, 128)
+  store8(rt_sha_pad, 0x80)
+  rt_sha_state = alloc(32)
+  // 印の計算では、混ぜるデータの長さがいつも同じ。後ろに足す分は、先に作っておける。
+  rt_sha_mac = alloc(128)
+  copy(rt_sha_mac + 16, rt_sha_pad, 48)
+  store32(rt_sha_mac + 60, swap32((64 + 16) * 8))
+  copy(rt_sha_mac + 96, rt_sha_pad, 32)
+  store32(rt_sha_mac + 124, swap32((64 + 32) * 8))
+  rt_token = alloc(56)
+  rt_base64 = alloc(256)
+  let mut c = 0
+  while c < 256 {
+    store8(rt_base64 + c, rt_base64_value(c))
+    c = c + 1
+  }
+  rt_token_mac = alloc(32)
+  rt_hex_words(rt_sha_init, "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19")
+  rt_hex_words(rt_sha_k, "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174")
+  rt_hex_words(rt_sha_k + 64, "e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca635114292967")
+  rt_hex_words(rt_sha_k + 128, "27b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa070")
+  rt_hex_words(rt_sha_k + 192, "19a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2")
+}
+
+// 16 進 8 文字ごとに、4 バイトの整数にして並べる。
+fn rt_hex_words(dst: i64, text: str) {
+  let mut i = 0
+  while i < text.len {
+    let mut v = 0
+    let mut k = 0
+    while k < 8 {
+      v = v * 16 + rt_hex_digit(text[i + k])
+      k = k + 1
+    }
+    store32(dst + i / 2, v)
+    i = i + 8
+  }
+}
+
+// ---- SHA-256 ----
+
+// from の状態から p の size バイトを混ぜ込み、結果の 32 バイトを dst に書く。
+// before は、from までに混ぜ込んだ長さ。
+fn rt_sha_finish(from: i64, before: i64, p: i64, size: i64, dst: i64) {
+  let state = rt_sha_state
+  copy(state, from, 32)
+  let mut off = 0
+  while size - off >= 64 {
+    sha_block(state, p + off, rt_sha_k)
+    off = off + 64
+  }
+  // 残りの後ろに 0x80 と 0 を足し、最後の 8 バイトに長さ (ビット数) を書く。
+  let buf = rt_sha_buf
+  let rest = size - off
+  let mut total = 64
+  if rest >= 56 { total = 128 }
+  copy(buf, p + off, rest)
+  copy(buf + rest, rt_sha_pad, total - rest)
+  let bits = (before + size) * 8
+  store32(buf + total - 8, swap32(bits >> 32))
+  store32(buf + total - 4, swap32(bits & 0xffffffff))
+  sha_block(state, buf, rt_sha_k)
+  if total == 128 { sha_block(state, buf + 64, rt_sha_k) }
+  swap_words(dst, state)
+}
+
+// 文字列の SHA-256 を、16 進の 64 文字で返す。
+fn sha256(s: str) -> str {
+  let hash = alloc(32)
+  rt_sha_finish(rt_sha_init, 0, str_ptr(s), s.len, hash)
+  let out = alloc(64)
+  hex(out, hash, 32)
+  return make_str(out, 64)
+}
+
+// ---- 鍵 ----
+
+// 環境変数 TOKEN_KEYS から鍵を読む。形は「番号:16 進 64 文字」をカンマで区切ったもの。
+// 先頭の鍵で新しいトークンを作り、全部の鍵で確かめる。鍵を入れ替えるときは、
+// 新しい鍵を先頭に足し、古いトークンの期限が過ぎてから、古い鍵を消す。
+fn rt_load_keys() {
+  rt_token_key = -1
+  rt_token_keys = rt_must(rt_mmap(256 * 72) - 1, "mmap") + 1
+  let text = rt_env("TOKEN_KEYS")
+  if text.len == 0 { rt_key_error() }
+  let mut i = 0
+  while true {
+    let mut number = 0
+    let start = i
+    while i < text.len && rt_is_digit(text[i]) && i - start < 4 {
+      number = number * 10 + text[i] - '0'
+      i = i + 1
+    }
+    if i == start || number > 255 || text.len - i < 65 { rt_key_error() }
+    if text[i] != ':' { rt_key_error() }
+    rt_set_key(number, make_str(str_ptr(text) + i + 1, 64))
+    if rt_token_key < 0 { rt_token_key = number }
+    i = i + 65
+    if i == text.len { return }
+    if text[i] != ',' { rt_key_error() }
+    i = i + 1
+  }
+}
+
+fn rt_key_error() {
+  rt_must(-22, "環境変数 TOKEN_KEYS に、トークンの鍵を「番号:16 進 64 文字」の形で入れてください。鍵は openssl rand -hex 32 で作れます")
+}
+
+// HMAC は、鍵と決まった模様を混ぜた 64 バイトを、内側と外側のハッシュの先頭に置く。
+// その部分は毎回同じなので、起動時に計算しておく。
+fn rt_set_key(number: i64, text: str) {
+  let slot = rt_token_keys + number * 72
+  if load64(slot) != 0 { rt_key_error() }
+  let block = alloc(64)
+  let mut pass = 0
+  while pass < 2 {
+    let mut pad = 0x36
+    if pass == 1 { pad = 0x5c }
+    let mut i = 0
+    while i < 64 {
+      let mut b = 0
+      if i < 32 {
+        let high = rt_hex_digit(text[i * 2])
+        let low = rt_hex_digit(text[i * 2 + 1])
+        if high < 0 || low < 0 { rt_key_error() }
+        b = high * 16 + low
+      }
+      store8(block + i, b ^ pad)
+      i = i + 1
+    }
+    copy(slot + 8 + pass * 32, rt_sha_init, 32)
+    sha_block(slot + 8 + pass * 32, block, rt_sha_k)
+    pass = pass + 1
+  }
+  rt_z_fill(block, 0, 64)
+  store64(slot, 1)
+}
+
+// ---- トークン ----
+
+// rt_token の先頭 16 バイトの印を計算し、rt_token_mac に置く。
+fn rt_token_sign(slot: i64) {
+  let state = rt_sha_state
+  let inner = rt_sha_mac
+  store64(inner, load64(rt_token))
+  store64(inner + 8, load64(rt_token + 8))
+  copy(state, slot + 8, 32)
+  sha_block(state, inner, rt_sha_k)
+  let outer = inner + 64
+  swap_words(outer, state)
+  copy(state, slot + 40, 32)
+  sha_block(state, outer, rt_sha_k)
+  swap_words(rt_token_mac, state)
+}
+
+fn rt_base64_char(v: i64) -> i64 {
+  if v < 26 { return 'A' + v }
+  if v < 52 { return 'a' + v - 26 }
+  if v < 62 { return '0' + v - 52 }
+  if v == 62 { return '-' }
+  return '_'
+}
+
+fn rt_base64_value(c: i64) -> i64 {
+  if c >= 'A' && c <= 'Z' { return c - 'A' }
+  if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+  if c >= '0' && c <= '9' { return c - '0' + 52 }
+  if c == '-' { return 62 }
+  if c == '_' { return 63 }
+  return -1
+}
+
+// プレイヤー id が、これから seconds 秒の間だけ使えるトークンを作る。
+fn issue_token(id: i64, seconds: i64) -> str {
+  if seconds < 1 || seconds > 315360000 { panic("トークンの有効期間は 1 秒から 10 年までです") }
+  let expires = rt_time() / 1000000 + seconds
+  store64(rt_token, rt_token_key | expires << 8)
+  store64(rt_token + 8, id)
+  rt_token_sign(rt_token_keys + rt_token_key * 72)
+  copy(rt_token + 16, rt_token_mac, 32)
+  let out = alloc(64)
+  let mut i = 0
+  while i < 16 { // 3 バイトを 4 文字に
+    let p = rt_token + i * 3
+    let v = load8(p) << 16 | load8(p + 1) << 8 | load8(p + 2)
+    store8(out + i * 4, rt_base64_char(v >> 18))
+    store8(out + i * 4 + 1, rt_base64_char(v >> 12 & 63))
+    store8(out + i * 4 + 2, rt_base64_char(v >> 6 & 63))
+    store8(out + i * 4 + 3, rt_base64_char(v & 63))
+    i = i + 1
+  }
+  return make_str(out, 64)
+}
+
+// Authorization ヘッダーのトークンを確かめ、プレイヤーの ID を返す。
+fn rt_auth() -> i64 {
+  rt_status = 401
+  if rt_bearer == 0 || rt_bearer_len != 64 { throw("Unauthorized") }
+  if unbase64(rt_token, rt_bearer) { throw("Unauthorized") }
+  let slot = rt_token_keys + load8(rt_token) * 72
+  if load64(slot) == 0 { throw("Unauthorized") }
+  rt_token_sign(slot)
+  // 途中で違いが見つかっても、最後まで比べる。かかった時間から、
+  // 何バイト目まで合っていたかを推測されないようにするため。
+  let mac = rt_token_mac
+  let sent = rt_token + 16
+  let diff = (load64(sent) ^ load64(mac)) | (load64(sent + 8) ^ load64(mac + 8)) | (load64(sent + 16) ^ load64(mac + 16)) | (load64(sent + 24) ^ load64(mac + 24))
+  if diff != 0 { throw("Unauthorized") }
+  if shift_right(load64(rt_token), 8) <= rt_time() / 1000000 { throw("TokenExpired") }
+  rt_player = load64(rt_token + 8)
+  rt_has_player = true
+  return rt_player
+}
