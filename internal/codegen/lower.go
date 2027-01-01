@@ -1,6 +1,7 @@
 package codegen
 
 import (
+	"math/big"
 	"sort"
 
 	"zuno/internal/syntax"
@@ -198,7 +199,7 @@ func (c *copier) expr(x syntax.Expr) syntax.Expr {
 	case *syntax.Unary:
 		return &syntax.Unary{Typed: x.Typed, Op: x.Op, X: c.expr(x.X)}
 	case *syntax.Binary:
-		return &syntax.Binary{Typed: x.Typed, Op: x.Op, X: c.expr(x.X), Y: c.expr(x.Y)}
+		return fold(&syntax.Binary{Typed: x.Typed, Op: x.Op, X: c.expr(x.X), Y: c.expr(x.Y)})
 	case *syntax.Select:
 		return &syntax.Select{Typed: x.Typed, X: c.expr(x.X), Name: x.Name, Field: x.Field}
 	case *syntax.Index:
@@ -230,6 +231,34 @@ func (c *copier) expr(x syntax.Expr) syntax.Expr {
 		return c.embed(&call)
 	}
 	return x // 定数など、変わらないもの
+}
+
+// fold は、定数どうしの計算を先に済ませる。あふれる計算は、実行時エラーにするため、そのまま残す。
+func fold(x *syntax.Binary) syntax.Expr {
+	a, ok := constant(x.X)
+	b, ok2 := constant(x.Y)
+	if !ok || !ok2 {
+		return x
+	}
+	p, q := big.NewInt(a), big.NewInt(b)
+	switch x.Op {
+	case "+":
+		p.Add(p, q)
+	case "-":
+		p.Sub(p, q)
+	case "*":
+		p.Mul(p, q)
+	case "&":
+		p.And(p, q)
+	case "|":
+		p.Or(p, q)
+	default:
+		return x
+	}
+	if !p.IsInt64() {
+		return x
+	}
+	return &syntax.IntLit{Typed: x.Typed, Value: p.Int64()}
 }
 
 // embed は、呼び出しを、関数の本体の写しに置き換える。
