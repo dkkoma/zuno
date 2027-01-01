@@ -9,12 +9,13 @@ on:
         type: choice
         options: [cpu, gacha]
         default: cpu
-      seconds:
-        description: 1 回の計測時間 (秒)
-        default: "0.5"
-      rounds:
-        description: 繰り返す回数
-        default: "3"
+      args:
+        description: 計測の引数。-t は 1 回の秒数、-n は繰り返す回数
+        default: "-t 0.5 -n 3"
+      need_counters:
+        description: CPU 内部の数字が読めないマシンなら、測らずに終える
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency: measure
@@ -28,20 +29,22 @@ jobs:
         with:
           go-version-file: go.mod
       - name: マシンの素性
+        id: probe
+        env:
+          NEED: ${{ inputs.need_counters }}
         run: |
           go build -o /tmp/probe ./bench/probe
-          sudo taskset -c 0 /tmp/probe
+          sudo taskset -c 0 /tmp/probe | tee /tmp/probe.txt
+          if [ "$NEED" = true ] && ! grep -q '数字: 読める' /tmp/probe.txt; then echo skip=true >> "$GITHUB_OUTPUT"; fi
       - name: CPU だけの API を比べる
-        if: inputs.target == 'cpu'
+        if: inputs.target == 'cpu' && steps.probe.outputs.skip != 'true'
         env:
-          SECONDS_EACH: ${{ inputs.seconds }}
-          ROUNDS: ${{ inputs.rounds }}
-        run: bench/run.sh -t "$SECONDS_EACH" -n "$ROUNDS"
+          ARGS: ${{ inputs.args }}
+        run: bench/run.sh $ARGS
       - name: MySQL を使うガチャを比べる
-        if: inputs.target == 'gacha'
+        if: inputs.target == 'gacha' && steps.probe.outputs.skip != 'true'
         env:
-          SECONDS_EACH: ${{ inputs.seconds }}
-          ROUNDS: ${{ inputs.rounds }}
+          ARGS: ${{ inputs.args }}
         run: |
           bench/mysql.sh
-          bench/gacha.sh -t "$SECONDS_EACH" -n "$ROUNDS"
+          bench/gacha.sh $ARGS

@@ -10,6 +10,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"flag"
 	"fmt"
@@ -119,7 +120,7 @@ func main() {
 		}
 	}
 	for _, name := range names {
-		fmt.Printf("\n%s (%d 接続、MySQL %d 本)\n%-14s %8s %12s %12s %12s %8s %8s %10s\n", name, *conns, *dbConns, "", "req/s", "user us/req", "kernel us/req", "MySQL us/req", "p50 us", "p99 us", "最大 RSS")
+		fmt.Printf("\n%s (%d 接続、MySQL %d 本)\n%-14s %8s %12s %12s %12s %8s %8s %10s   %s\n", name, *conns, *dbConns, "", "req/s", "user us/req", "kernel us/req", "MySQL us/req", "p50 us", "p99 us", "最大 RSS", "req/s の幅")
 		for _, server := range servers {
 			rs := results[server+" "+name]
 			m := func(f func(result) float64) float64 {
@@ -134,9 +135,10 @@ func main() {
 			if a, _, ok := strings.Cut(server, "="); ok {
 				label = a
 			}
-			fmt.Printf("%-14s %8.0f %12.2f %12.2f %12.1f %8.0f %8.0f %7d KiB\n", label, m(func(r result) float64 { return r.rps }),
+			fmt.Printf("%-14s %8.0f %12.2f %12.2f %12.1f %8.0f %8.0f %7d KiB   %.0f - %.0f\n", label, m(func(r result) float64 { return r.rps }),
 				m(func(r result) float64 { return r.user }), m(func(r result) float64 { return r.sys }), m(func(r result) float64 { return r.mysql }),
-				m(func(r result) float64 { return r.p50 }), m(func(r result) float64 { return r.p99 }), memory[server])
+				m(func(r result) float64 { return r.p50 }), m(func(r result) float64 { return r.p99 }), memory[server],
+				slices.MinFunc(rs, byRPS).rps, slices.MaxFunc(rs, byRPS).rps)
 			var v pmu.Values
 			for i := range v {
 				v[i] = m(func(r result) float64 { return r.pmu[i] })
@@ -147,6 +149,8 @@ func main() {
 		}
 	}
 }
+
+func byRPS(a, b result) int { return cmp.Compare(a.rps, b.rps) }
 
 func player(i int) int64 { return 7000000000000000000 + int64(i)*12345678901 }
 
