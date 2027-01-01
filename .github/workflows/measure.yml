@@ -4,6 +4,11 @@ name: measure
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: 測るもの
+        type: choice
+        options: [cpu, gacha]
+        default: cpu
       seconds:
         description: 1 回の計測時間 (秒)
         default: "0.5"
@@ -14,7 +19,7 @@ permissions:
   contents: read
 concurrency: measure
 jobs:
-  cpu:
+  measure:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -27,7 +32,16 @@ jobs:
           go build -o /tmp/probe ./bench/probe
           sudo taskset -c 0 /tmp/probe
       - name: CPU だけの API を比べる
+        if: inputs.target == 'cpu'
         env:
           SECONDS_EACH: ${{ inputs.seconds }}
           ROUNDS: ${{ inputs.rounds }}
         run: bench/run.sh -t "$SECONDS_EACH" -n "$ROUNDS"
+      - name: MySQL を使うガチャを比べる
+        if: inputs.target == 'gacha'
+        env:
+          SECONDS_EACH: ${{ inputs.seconds }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          bench/mysql.sh
+          bench/gacha.sh -t "$SECONDS_EACH" -n "$ROUNDS"
