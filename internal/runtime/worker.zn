@@ -1,0 +1,508 @@
+// データベースを待つリクエストのための「作業場所」。
+//
+// サーバーは 1 スレッドなので、MySQL の返事をその場で待つと、他の全員が止まる。
+// そこで、データベースを使うリクエストには、専用のスタックとメモリと MySQL の接続を
+// ひとまとめにした作業場所を 1 つ貸す。待つ間は元のスタックに戻って他の仕事を進め、
+// 返事が届いたら、待っていた所の続きから再開する。
+//
+//   元のスタック: epoll -> 読む -> [作業場所へ] ....... 他の仕事 ....... [作業場所へ] -> 送る
+//   作業場所:                       処理 -> SQL を送る -> (待つ) -> 続き -> 終わり
+//
+// 作業場所の数が、同時に使う MySQL の接続の数になる。空きがなければ列に並び、
+// 長く待たせるより先に 503 を返す。これが受付制限で、アクセスが集中しても
+// 使うメモリと、データベースへの負荷が決まった量を超えない。
+
+const RT_SYS_MADVISE = 28
+
+const RT_MAX_WAITING = 1024 // 空きを待てるリクエストの数
+const RT_WAIT_MS = 3000     // 空きを待つ時間の上限
+const RT_DB_MS = 10000      // MySQL の返事を 1 回に待つ時間の上限
+const RT_MAX_ATTEMPTS = 4   // デッドロックなどで、最初からやり直す回数の上限
+const RT_CLEAN_MS = 60000   // 古い冪等レコードを消す間隔
+const RT_CLEAN_ROWS = 1000  // 1 回に消す行の数
+
+// 作業場所 1 つ分のメモリの割り振り。使った分だけ実メモリになる。
+//
+// CPU のキャッシュは、番地の下 12 桁 (2 進) ごとに置き場所が決まっている。全部の先頭を
+// 4096 の倍数にそろえると、どの先頭も同じ場所を取り合うので、少しずつずらしてある。
+const RT_W_STACK = 8192       // 手前の 4 KiB は RtWorker と届いたトークンなど
+const RT_W_STACK_SIZE = 262144
+const RT_W_STACK_SPARE = 65536 // 深さを調べない関数のために残しておく分
+const RT_W_MARKS = 270336     // RtMark の並び
+const RT_W_ROWS = 294912      // lock で読んだ行の並び
+const RT_W_BODY = 304128      // 届いた本文
+const RT_W_UNPACKED = 372736  // 展開した本文
+const RT_W_OUT = 443904       // レスポンス
+const RT_W_LOG = 715008       // 分析ログ
+const RT_W_RX = 985920        // MySQL から届いたデータ
+const RT_W_SQL = 2035072      // MySQL へ送る SQL
+const RT_W_ARENA = 3871232
+const RT_WORKER_SIZE = 8069824 // 隣の作業場所とも、704 バイトずらす
+
+const RT_RX_SIZE = 1048576
+const RT_SQL_SIZE = 1835008
+const RT_MAX_MARKS = 1024
+const RT_MAX_ROWS = 256
+
+struct RtWorker {
+  next: i64      // 空いている作業場所の並び
+  running: bool  // リクエストを処理しているか
+  waiting: bool  // MySQL の返事を待っているか
+  timed_out: bool
+  deadline: i64
+
+  // 待っている間、グローバル変数の値を退避する場所
+  sp: i64
+  arena: i64
+  catch: i64
+  out: i64
+  out_end: i64
+  log: i64
+  player: i64
+  has_player: bool
+
+  // 処理中のリクエスト
+  fd: i64
+  route: i64
+  path: str
+  closing: bool
+  packed: bool
+  accepts_zstd: bool
+  bearer: i64
+  bearer_len: i64
+  key: str       // Idempotency-Key
+  body_len: i64
+  reply: i64     // レスポンスの本文の先頭
+  reply_end: i64
+  out_len: i64
+  log_len: i64
+
+  // データベース (mysql.zn)
+  db: i64        // MySQL との接続。なければ -1
+  rx_pos: i64
+  rx_end: i64
+  seq: i64
+  tx: bool       // トランザクションが必要か
+  once: bool     // idempotent か
+  tx_open: bool  // BEGIN を SQL に書いたか
+  sent: bool     // この回の SQL を 1 度でも送ったか
+  pending: bool  // 返事を受け取り終わっていないか
+  committing: bool // COMMIT を送り、返事を待っているか
+  retry: bool    // 最初からやり直してよい失敗か
+  replay: bool   // 前に成功したリクエストの再送か
+  marks: i64     // 送る前の SQL 文の数
+  asked: i64     // 送った SQL 文の数
+  unread: i64    // そのうち、まだ返事を読んでいない数
+  join: i64      // 続けて行を足せる文の種類。なければ 0
+  joined: i64    // その文の行の数
+  join_name: i64 // その文の、重複したときの名前の場所
+  tail: str      // その文の後ろに付けるもの
+  grouped: bool  // 読み取りをまとめて送る準備中か
+  found: bool    // 前に成功していた記録が見つかったか
+  rows: i64      // lock で読んだ行の数
+  request: i64   // リクエストのハッシュの場所
+
+  now: i64       // リクエストを始めた時刻。途中で変わらない
+  master: i64    // 使うマスターデータの版
+}
+
+global rt_w: RtWorker // 今動いている作業場所
+global rt_workers: i64
+global rt_worker_count: i64
+global rt_free_worker: i64 // 空いている作業場所。なければ 0
+global rt_active: i64      // 使っている作業場所の数
+global rt_main_sp: i64     // 元のスタックの退避先。rt_serve が確保する
+global rt_main_arena_base: i64
+global rt_main_stack_limit: i64
+global rt_main_arena_end: i64
+global rt_main_unpacked: i64
+global rt_clock: i64       // 起動からの経過ミリ秒。まだ調べていなければ 0
+global rt_checked: i64     // 最後に時間切れを調べた時刻
+global rt_clean_at: i64    // 次に古い冪等レコードを消す時刻
+
+// 空きを待つ接続の列。fd を、輪のように使い回す場所に並べる。
+global rt_line: i64
+global rt_line_head: i64
+global rt_line_count: i64
+// レスポンスを返し終え、届いている続きを処理できる接続の列。
+global rt_ready: i64
+global rt_ready_head: i64
+global rt_ready_count: i64
+
+global rt_turn: i64     // 列の先頭を処理している間は 1。断る番なら 2
+global rt_started: i64  // rt_request が準備した作業場所。なければ 0
+global rt_blocked: bool // 空きがなくて、rt_request が進めなかったか
+global rt_key: i64      // 届いた Idempotency-Key の場所。なければ 0
+global rt_key_len: i64
+
+fn rt_worker(p: i64) -> RtWorker { return at(p) }
+
+fn rt_workers_init(count: i64) {
+  rt_worker_count = count
+  rt_workers = rt_must(rt_mmap(count * RT_WORKER_SIZE) - 1, "mmap") + 1
+  rt_line = rt_must(rt_mmap(RT_MAX_FD * 8) - 1, "mmap") + 1
+  rt_ready = rt_must(rt_mmap(RT_MAX_FD * 8) - 1, "mmap") + 1
+  rt_main_arena_base = rt_arena_base
+  rt_main_stack_limit = rt_stack_limit
+  rt_main_arena_end = rt_arena_end
+  rt_main_unpacked = rt_unpacked
+  let mut i = count
+  while i > 0 {
+    i = i - 1
+    let p = rt_workers + i * RT_WORKER_SIZE
+    let mut w = rt_worker(p)
+    w.db = -1
+    let top = p + RT_W_STACK + RT_W_STACK_SIZE - 64
+    store64(top + 48, worker_entry()) // その下の 48 バイトは、最初から 0
+    w.sp = top
+    w.next = rt_free_worker
+    rt_free_worker = p
+  }
+}
+
+// 経過時間。1 回の epoll の分を処理する間は、同じ値を使い回す。
+fn rt_ticks() -> i64 {
+  if rt_clock == 0 {
+    rt_ask_clock(1)
+    rt_clock = load64(rt_scratch) * 1000 + load64(rt_scratch + 8) / 1000000
+  }
+  return rt_clock
+}
+
+// ---- スタックの切り替え ----
+
+// 作業場所 p の続きを実行し、待つか終わるまで進める。元のスタックから呼ぶ。
+fn rt_resume(p: i64) {
+  let mut w = rt_worker(p)
+  let log = rt_log
+  let log_end = rt_log_end_limit
+  let time = rt_now
+  let master = rt_master
+  w.waiting = false
+  rt_w = w
+  rt_arena_base = p + RT_W_ARENA
+  rt_arena_end = p + RT_WORKER_SIZE
+  rt_stack_limit = p + RT_W_STACK + RT_W_STACK_SPARE
+  rt_unpacked = p + RT_W_UNPACKED
+  rt_log_end_limit = p + RT_W_LOG + RT_MAX_LOG
+  rt_arena = w.arena
+  rt_catch = w.catch
+  rt_out = w.out
+  rt_out_end = w.out_end
+  rt_log = w.log
+  rt_player = w.player
+  rt_has_player = w.has_player
+  rt_now = w.now
+  rt_master = w.master
+  rt_status = 422
+  switch_stack(rt_main_sp, w.sp)
+  rt_arena_base = rt_main_arena_base
+  rt_arena_end = rt_main_arena_end
+  rt_arena = rt_arena_base
+  rt_stack_limit = rt_main_stack_limit
+  rt_unpacked = rt_main_unpacked
+  rt_catch = 0
+  rt_log = log
+  rt_log_end_limit = log_end
+  rt_now = time
+  rt_master = master
+  if !w.running { rt_worker_finish(p) }
+}
+
+// 元のスタックに戻る。次に rt_resume されると、ここから続く。作業場所から呼ぶ。
+fn rt_pause() {
+  let mut w = rt_w
+  w.arena = rt_arena
+  w.catch = rt_catch
+  w.out = rt_out
+  w.out_end = rt_out_end
+  w.log = rt_log
+  w.player = rt_player
+  w.has_player = rt_has_player
+  switch_stack(rt_field_sp(), load64(rt_main_sp))
+}
+
+fn rt_field_sp() -> i64 { return rt_w_address() + 40 } // RtWorker の sp の場所
+
+// 今の作業場所の番地。アリーナの場所から逆算する。
+fn rt_w_address() -> i64 { return rt_arena_base - RT_W_ARENA }
+
+// 作業場所のスタックで最初に実行される。リクエストを 1 つ終えるたびに、元へ戻る。
+fn rt_worker_main() {
+  while true {
+    rt_worker_run()
+    let mut w = rt_w
+    w.running = false
+    rt_pause()
+  }
+}
+
+// ---- リクエスト 1 つの処理 ----
+
+// 失敗するかもしれない作業の番号。try_call に渡す。
+const RT_STEP_CONNECT = -1
+const RT_STEP_ROLLBACK = -2
+const RT_STEP_REPLAY = -3
+const RT_STEP_CLEAN = -5
+
+fn rt_step(step: i64) {
+  if step == RT_STEP_CONNECT { rt_db_connect() }
+  if step == RT_STEP_ROLLBACK { rt_db_rollback() }
+  if step == RT_STEP_REPLAY { rt_db_replay() }
+  if step == RT_STEP_CLEAN { rt_db_clean() }
+  if step == RT_STEP_MASTER { rt_master_read_file() }
+}
+
+fn rt_worker_run() {
+  let mut w = rt_w
+  let base = rt_w_address()
+  let mut attempt = 1
+  while true {
+    // 前の回の跡を消して、最初から始める。
+    rt_arena = rt_arena_base
+    rt_log = base + RT_W_LOG
+    w.marks = 0
+    w.rows = 0
+    w.tx = false
+    w.once = false
+    w.tx_open = false
+    w.sent = false
+    w.committing = false
+    w.retry = false
+    w.replay = false
+    w.request = 0
+    rt_fail_name = ""
+    rt_has_player = false
+
+    let mut failed = false
+    if w.db < 0 { failed = try_call(RT_STEP_CONNECT) }
+    if !failed {
+      // 接続を待つ間に他のリクエストが使うので、ここで入れる。本文を読み終えるまでは待たない。
+      rt_packed = w.packed
+      rt_bearer = w.bearer
+      rt_bearer_len = w.bearer_len
+      rt_js = base + RT_W_BODY
+      rt_js_end = rt_js + w.body_len
+      failed = try_call(w.route)
+    }
+    if w.route == RT_STEP_CLEAN { // 返事をする相手がいない
+      if w.pending { rt_db_close() }
+      return
+    }
+    let mut status = rt_status
+    let mut name = rt_fail_name
+    if failed {
+      // 途中までの変更を取り消す。返事を読み残していたら、接続ごと捨てる。
+      if w.pending { rt_db_close() }
+      if w.db >= 0 && w.sent && w.tx_open && try_call(RT_STEP_ROLLBACK) { rt_db_close() }
+      rt_log = base + RT_W_LOG
+      if w.request != 0 && w.db >= 0 && !w.retry && (w.replay || status == 422 || name.len == 0) {
+        let problem = try_call(RT_STEP_REPLAY)
+        if problem && w.pending { rt_db_close() }
+        if problem || w.found { // 見つからなければ、元の失敗をそのまま返す
+          failed = problem
+          status = rt_status
+          name = rt_fail_name
+        }
+      }
+    }
+    if failed && w.retry && attempt < RT_MAX_ATTEMPTS {
+      attempt = attempt + 1
+      continue
+    }
+
+    if !failed {
+      w.log_len = rt_log - (base + RT_W_LOG)
+      rt_out = w.reply_end
+      rt_accepts_zstd = w.accepts_zstd
+      rt_close = w.closing
+      rt_seal(base + RT_W_OUT, w.reply)
+    } else {
+      w.log_len = 0
+      rt_out = base + RT_W_OUT
+      rt_close = w.closing
+      if name.len == 0 { rt_error(500, "Internal") } else { rt_error(status, name) }
+    }
+    w.out_len = rt_out - (base + RT_W_OUT)
+    return
+  }
+}
+
+// 終わった作業場所から、ログとレスポンスを受け取る。元のスタックで動く。
+fn rt_worker_finish(p: i64) {
+  let mut w = rt_worker(p)
+  if w.route == RT_STEP_CLEAN {
+    rt_worker_release(p)
+    return
+  }
+  rt_out = rt_out_free
+  if rt_full() || rt_queued >= RT_QUEUE_SIZE - 1 { rt_flush() }
+  copy(rt_log, p + RT_W_LOG, w.log_len)
+  rt_log = rt_log + w.log_len
+  copy(rt_out_free, p + RT_W_OUT, w.out_len)
+  let mut flags = RT_Q_WORKER
+  if w.closing { flags = RT_Q_WORKER | RT_Q_CLOSE }
+  rt_enqueue(w.fd, rt_out_free, w.out_len, flags)
+  rt_out_free = rt_out_free + w.out_len
+
+  // 珍しく大きなデータを扱ったら、メモリを OS に返しておく。
+  if w.arena - (p + RT_W_ARENA) + w.out_len + w.log_len + w.body_len > 131072 {
+    let from = (p + RT_W_BODY + 4095) / 4096 * 4096
+    let size = (p + RT_WORKER_SIZE) / 4096 * 4096 - from
+    syscall(RT_SYS_MADVISE, from, size, 4, 0, 0, 0) // MADV_DONTNEED
+  }
+  rt_worker_release(p)
+}
+
+fn rt_worker_release(p: i64) {
+  let mut w = rt_worker(p)
+  w.running = false
+  w.next = rt_free_worker
+  rt_free_worker = p
+  rt_active = rt_active - 1
+  rt_busy = rt_busy - 1
+}
+
+// 空いている作業場所に、読み終えたリクエストを写す。なければ 0 を返す。
+fn rt_worker_take(route: i64, path: str, body: i64, length: i64) -> i64 {
+  let p = rt_free_worker
+  if p == 0 || rt_line_count > 0 && rt_turn == 0 { return 0 } // 先に待っている人がいる
+  let mut w = rt_worker(p)
+  rt_free_worker = w.next
+  rt_active = rt_active + 1
+  rt_busy = rt_busy + 1
+  w.running = true
+  w.timed_out = false
+  w.now = rt_time()
+  w.master = rt_master
+  w.route = route
+  w.closing = rt_close
+  w.packed = rt_packed
+  w.accepts_zstd = rt_accepts_zstd
+  // 受信バッファは次の人が使うので、後で見るものは全て写しておく。
+  let mut note = p + 4096
+  w.bearer = 0
+  w.bearer_len = rt_bearer_len
+  if rt_bearer != 0 && rt_bearer_len == 64 {
+    w.bearer = note
+    copy(note, rt_bearer, 64)
+  }
+  note = note + 80 // トークンは 4 バイトずつ読むので、少し空けておく
+  w.key = ""
+  if rt_key != 0 {
+    w.key = make_str(note, rt_key_len)
+    copy(note, rt_key, rt_key_len)
+  }
+  note = note + 64
+  let mut path_len = path.len
+  if path_len > 3900 { path_len = 3900 }
+  w.path = make_str(note, path_len)
+  copy(note, str_ptr(path), path_len)
+  w.body_len = length
+  copy(p + RT_W_BODY, body, length)
+  store8(p + RT_W_BODY + length, 0)
+  return p
+}
+
+// 時間が来ていて、作業場所も空いていれば、古い冪等レコードを消す。リクエストの処理と同じ仕組みで、
+// 裏で進む。失敗しても、次の回にやり直すだけでよい。
+fn rt_clean_poll() {
+  let now = rt_ticks()
+  if rt_clean_at == 0 { rt_clean_at = now + 1000 } // 起動した直後は、リクエストを優先する
+  let p = rt_free_worker
+  if now < rt_clean_at || p == 0 || rt_line_count > 0 || rt_draining { return }
+  rt_clean_at = now + RT_CLEAN_MS
+  let mut w = rt_worker(p)
+  rt_free_worker = w.next
+  rt_active = rt_active + 1
+  rt_busy = rt_busy + 1
+  w.running = true
+  w.timed_out = false
+  w.route = RT_STEP_CLEAN
+  w.key = ""
+  w.body_len = 0
+  rt_resume(p)
+}
+
+// ---- 列 ----
+
+fn rt_line_push(fd: i64) {
+  store64(rt_line + ((rt_line_head + rt_line_count) & (RT_MAX_FD - 1)) * 8, fd)
+  rt_line_count = rt_line_count + 1
+}
+
+fn rt_line_pop() -> i64 {
+  let fd = load64(rt_line + rt_line_head * 8)
+  rt_line_head = (rt_line_head + 1) & (RT_MAX_FD - 1)
+  rt_line_count = rt_line_count - 1
+  return fd
+}
+
+fn rt_ready_push(fd: i64) {
+  store64(rt_ready + ((rt_ready_head + rt_ready_count) & (RT_MAX_FD - 1)) * 8, fd)
+  rt_ready_count = rt_ready_count + 1
+}
+
+fn rt_ready_pop() -> i64 {
+  let fd = load64(rt_ready + rt_ready_head * 8)
+  rt_ready_head = (rt_ready_head + 1) & (RT_MAX_FD - 1)
+  rt_ready_count = rt_ready_count - 1
+  return fd
+}
+
+// 列に並んでいた接続の、届いている分を処理する。
+fn rt_continue(fd: i64, turn: i64) {
+  let mut c = rt_conn(fd)
+  c.waiting = false
+  if c.dead {
+    rt_drop(fd)
+    return
+  }
+  rt_attach(fd)
+  rt_turn = turn
+  rt_process(fd, c.in_buf, c.in_len)
+  rt_turn = 0
+}
+
+// 溜まっているレスポンスを送り、空いた作業場所に、列の先頭から割り当てる。
+fn rt_settle() {
+  while true {
+    rt_flush()
+    let mut n = 0
+    while n < 256 && rt_ready_count > 0 {
+      let fd = rt_ready_pop()
+      let c = rt_conn(fd)
+      if !c.waiting && c.in_len > 0 { rt_process(fd, c.in_buf, c.in_len) }
+      n = n + 1
+    }
+    while n < 256 && rt_line_count > 0 && rt_free_worker != 0 {
+      rt_continue(rt_line_pop(), 1)
+      n = n + 1
+    }
+    if n == 0 { return }
+  }
+}
+
+// 時間切れを調べる。数を数えるだけなので、0.1 秒に 1 回で足りる。
+fn rt_check_time() {
+  let now = rt_ticks()
+  if now - rt_checked < 100 { return }
+  rt_checked = now
+  while rt_line_count > 0 {
+    let fd = load64(rt_line + rt_line_head * 8)
+    let c = rt_conn(fd)
+    if now - c.since < RT_WAIT_MS { break }
+    rt_line_pop()
+    rt_continue(fd, 2)
+  }
+  let mut i = 0
+  while i < rt_worker_count {
+    let p = rt_workers + i * RT_WORKER_SIZE
+    let mut w = rt_worker(p)
+    if w.waiting && now > w.deadline {
+      w.timed_out = true
+      rt_resume(p)
+    }
+    i = i + 1
+  }
+}

@@ -1,0 +1,837 @@
+// HTTP/1.1 サーバー。1 スレッドで、epoll を使って多数の接続を同時に扱う。
+//
+// 処理の流れ: epoll で読める接続を待つ -> 読む -> リクエストを処理 -> 返す
+//
+// 待っているだけの接続はバッファを持たない。1 回の read で全部届けば、
+// 共用の受信バッファだけで処理が終わる。途中までしか届かなかったときだけ、
+// その接続のためのバッファを確保する。
+//
+// 分析ログを書いたリクエストのレスポンスは、すぐには送らずに並べておく。
+// 1 回の epoll で届いた分をまとめてログに書き、書き終わってから送る (rt_flush)。
+// ログが失われたのに、クライアントには成功と伝わることを防ぐため。
+//
+// データベースを使うリクエストは、別のスタックの上で処理する (worker.zn)。
+// レスポンスの順番が入れ替わらないように、終わるまで同じ接続の次のリクエストは始めない。
+
+const RT_SYS_READ = 0
+const RT_SYS_CLOSE = 3
+const RT_SYS_MMAP = 9
+const RT_SYS_MUNMAP = 11
+const RT_SYS_SIGPROCMASK = 14
+const RT_SYS_SOCKET = 41
+const RT_SYS_SENDTO = 44
+const RT_SYS_BIND = 49
+const RT_SYS_LISTEN = 50
+const RT_SYS_SETSOCKOPT = 54
+const RT_SYS_EPOLL_WAIT = 232
+const RT_SYS_EPOLL_CTL = 233
+const RT_SYS_ACCEPT4 = 288
+const RT_SYS_SIGNALFD4 = 289
+const RT_SYS_EPOLL_CREATE1 = 291
+
+const RT_EPOLLIN = 1
+const RT_EPOLLOUT = 4
+const RT_EPOLL_ADD = 1
+const RT_EPOLL_DEL = 2
+const RT_EPOLL_MOD = 3
+
+const RT_MAX_FD = 65536
+const RT_CONN_SIZE = 104     // RtConn の大きさ
+const RT_MAX_HEADER = 16384  // リクエスト行とヘッダーの上限
+const RT_MAX_BODY = 65536    // 本文の上限
+const RT_IN_SIZE = 81920     // 上の 2 つの合計
+const RT_IN_ALLOC = 86016    // 終わりの印を置くための余白を足したもの
+const RT_MAX_SPARE = 256     // 取っておく受信バッファの数
+const RT_MAX_RESPONSE = 262144
+const RT_OUT_SIZE = 1048576
+const RT_MAX_EVENTS = 256
+const RT_LOG_SIZE = 1048576
+const RT_QUEUE_SIZE = 1024   // 送るのを待たせるレスポンスの数
+const RT_Q_CLOSE = 1         // 送った後で接続を閉じる
+const RT_Q_WORKER = 2        // 作業場所で処理したもの
+const RT_MIN_PACK = 1024   // これより小さいレスポンスは圧縮しない
+const RT_MAX_LOG = 262144 // リクエスト 1 つが書けるログの上限
+
+struct RtConn {
+  in_buf: i64  // 途中まで届いたリクエスト。なければ 0
+  in_len: i64
+  in_big: bool // in_buf の先頭 4 KiB より後ろも使ったか
+  out_buf: i64 // 送りきれなかったレスポンス。なければ 0
+  out_len: i64
+  out_off: i64 // 送り終えた長さ
+  closing: bool
+  waiting: bool  // 作業場所で処理しているか、空きを待っている
+  detached: bool // epoll の監視から外している
+  dead: bool     // waiting の間に切れた。終わってから閉じる
+  open: bool
+  since: i64     // 空きを待ち始めた時刻
+  db: i64        // MySQL との接続なら、その作業場所の番地
+}
+
+global rt_epoll: i64
+global rt_listener: i64
+global rt_signals: i64
+global rt_conns: i64    // RtConn の並び。接続の番号 (fd) で引く
+global rt_shared: i64   // 共用の受信バッファ
+global rt_spare: i64    // 使い終えた受信バッファの並び。先頭の 8 バイトが次の場所
+global rt_spare_count: i64
+global rt_out_base: i64 // 送信バッファの先頭
+global rt_scratch: i64  // システムコールとのやり取りに使う小さな場所
+global rt_busy: i64     // バッファを持っている接続の数
+global rt_draining: bool // 終了の準備中か
+
+// 送るのを待たせているレスポンスの並び。1 つにつき [fd][場所][長さ][RT_Q_ の組み合わせ]
+global rt_queue: i64
+global rt_queued: i64
+global rt_out_free: i64 // 送信バッファの、まだ使っていない場所
+
+global rt_status: i64  // 中断したときに返す HTTP ステータス
+global rt_packed: bool       // 本文が zstd で圧縮されているか
+global rt_accepts_zstd: bool // 圧縮したレスポンスを受け取れる相手か
+global rt_unpacked: i64      // 本文を展開する場所
+global rt_close: bool  // このレスポンスの後で接続を閉じるか
+
+fn rt_mmap(size: i64) -> i64 {
+  // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS
+  let p = syscall(RT_SYS_MMAP, 0, size, 3, 0x22, -1, 0)
+  if p < 0 && p > -4096 { return 0 }
+  return p
+}
+
+fn rt_munmap(p: i64, size: i64) {
+  syscall(RT_SYS_MUNMAP, p, size, 0, 0, 0, 0)
+}
+
+fn rt_conn(fd: i64) -> RtConn { return at(rt_conns + fd * RT_CONN_SIZE) }
+
+// 起動時のシステムコールが失敗したら、メッセージを出して終わる。
+fn rt_must(result: i64, what: str) -> i64 {
+  if result < 0 {
+    rt_write(2, "起動に失敗しました: " + what + " (errno " + to_str(-result) + ")\n")
+    syscall(RT_SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0)
+  }
+  return result
+}
+
+fn rt_epoll_set(op: i64, fd: i64, events: i64) -> i64 {
+  store32(rt_scratch, events)
+  store64(rt_scratch + 4, fd)
+  return syscall(RT_SYS_EPOLL_CTL, rt_epoll, op, fd, rt_scratch, 0, 0)
+}
+
+// 環境変数の値を返す。なければ空の文字列。
+fn rt_env(name: str) -> str {
+  let argc = load64(rt_start_sp)
+  let mut env = rt_start_sp + (argc + 2) * 8
+  while load64(env) != 0 {
+    let p = load64(env)
+    let mut n = 0
+    while load8(p + n) != 0 { n = n + 1 }
+    if n > name.len && make_str(p, name.len) == name && load8(p + name.len) == '=' {
+      return make_str(p + name.len + 1, n - name.len - 1)
+    }
+    env = env + 8
+  }
+  return ""
+}
+
+// 待ち受けるポート。Cloud Run は環境変数 PORT で指定する。なければ 8080。
+fn rt_port() -> i64 {
+  let text = rt_env("PORT")
+  if text.len == 0 { return 8080 }
+  let port = rt_length(str_ptr(text), str_ptr(text) + text.len)
+  if port < 1 || port > 65535 { rt_must(-22, "PORT の値が正しくありません") }
+  return port
+}
+
+fn rt_serve() {
+  rt_scratch = alloc(256)
+  let events = alloc(RT_MAX_EVENTS * 12)
+  rt_queue = alloc(RT_QUEUE_SIZE * 32)
+  rt_main_sp = alloc(8)
+  rt_log_init()
+  rt_clock_init()
+  rt_print_to_stderr = true
+  rt_crypto_init()
+  rt_time_init()
+  if rt_uses_master() { rt_master_init() }
+  if load64(rt_start_sp) == 2 { // 引数 check を付けると、マスターデータを調べるだけで終わる
+    let arg = load64(rt_start_sp + 16)
+    if load32(arg) == 0x63656863 && load8(arg + 4) == 'k' && load8(arg + 5) == 0 { return }
+  }
+  if rt_uses_token() { rt_load_keys() }
+  let mut workers = 0
+  if rt_uses_db() { workers = rt_db_init() }
+  rt_arena_base = rt_arena // ここまでは巻き戻さない
+
+  // 使った分だけ実メモリが割り当てられるので、大きめに予約してよい。
+  rt_conns = rt_must(rt_mmap(RT_MAX_FD * RT_CONN_SIZE) - 1, "mmap") + 1
+  rt_shared = rt_must(rt_mmap(RT_IN_ALLOC) - 1, "mmap") + 1
+  rt_out_base = rt_must(rt_mmap(RT_OUT_SIZE) - 1, "mmap") + 1
+  rt_out_free = rt_out_base
+  rt_unpacked = rt_must(rt_mmap(RT_MAX_BODY + 4096) - 1, "mmap") + 1
+  rt_z_init()
+  if workers > 0 { rt_workers_init(workers) }
+
+  rt_epoll = rt_must(syscall(RT_SYS_EPOLL_CREATE1, 0x80000, 0, 0, 0, 0, 0), "epoll_create1")
+
+  // SIGINT (2) と SIGTERM (15) を、epoll で待てる形で受け取る。
+  store64(rt_scratch, 1 << 1 | 1 << 14)
+  rt_must(syscall(RT_SYS_SIGPROCMASK, 0, rt_scratch, 0, 8, 0, 0), "rt_sigprocmask")
+  rt_signals = rt_must(syscall(RT_SYS_SIGNALFD4, -1, rt_scratch, 8, 0x80800, 0, 0), "signalfd4")
+  rt_must(rt_epoll_set(RT_EPOLL_ADD, rt_signals, RT_EPOLLIN), "epoll_ctl")
+
+  // AF_INET, SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC
+  rt_listener = rt_must(syscall(RT_SYS_SOCKET, 2, 0x80801, 0, 0, 0, 0), "socket")
+  store32(rt_scratch, 1)
+  rt_must(syscall(RT_SYS_SETSOCKOPT, rt_listener, 1, 2, rt_scratch, 4, 0), "SO_REUSEADDR")
+  rt_must(syscall(RT_SYS_SETSOCKOPT, rt_listener, 6, 1, rt_scratch, 4, 0), "TCP_NODELAY")
+  let port = rt_port()
+  store64(rt_scratch, 2 | port / 256 << 16 | port % 256 << 24) // 0.0.0.0:port
+  store64(rt_scratch + 8, 0)
+  rt_must(syscall(RT_SYS_BIND, rt_listener, rt_scratch, 16, 0, 0, 0), "bind")
+  rt_must(syscall(RT_SYS_LISTEN, rt_listener, 4096, 0, 0, 0, 0), "listen")
+  rt_must(rt_epoll_set(RT_EPOLL_ADD, rt_listener, RT_EPOLLIN), "epoll_ctl")
+
+  let mut quiet = 0
+  while true {
+    let mut timeout = -1
+    let busy = rt_active > 0 || rt_line_count > 0
+    if rt_draining || busy { timeout = 100 } else if rt_master != 0 { timeout = 1000 } else if rt_keep_seconds() > 0 { timeout = RT_CLEAN_MS }
+    let n = syscall(RT_SYS_EPOLL_WAIT, rt_epoll, events, RT_MAX_EVENTS, timeout, 0, 0)
+    if n == 0 && rt_draining {
+      // 新しい要求が来なくなり、送りかけもなければ終わる。待つのは最大 5 秒。
+      quiet = quiet + 1
+      if rt_busy == 0 || quiet >= 50 { return }
+    }
+    rt_now = 0
+    rt_clock = 0
+    let mut i = 0
+    while i < n {
+      let event = load32(events + i * 12)
+      let fd = load32(events + i * 12 + 4)
+      if fd == rt_listener {
+        rt_accept()
+      } else if fd == rt_signals {
+        rt_draining = true
+        rt_epoll_set(RT_EPOLL_DEL, rt_signals, 0)
+        syscall(RT_SYS_CLOSE, rt_listener, 0, 0, 0, 0, 0)
+        rt_listener = -1
+      } else if rt_conn_db(fd) != 0 {
+        rt_db_event(rt_conn_db(fd))
+      } else if event & RT_EPOLLOUT != 0 {
+        rt_writable(fd)
+      } else {
+        rt_readable(fd)
+      }
+      i = i + 1
+    }
+    if busy { rt_check_time() }
+    rt_settle()
+    if rt_keep_seconds() > 0 { rt_clean_poll() }
+    if rt_master != 0 { rt_master_poll() }
+  }
+}
+
+fn rt_accept() {
+  let mut i = 0
+  while i < 64 {
+    let fd = syscall(RT_SYS_ACCEPT4, rt_listener, 0, 0, 0x80800, 0, 0)
+    if fd < 0 { return }
+    if fd >= RT_MAX_FD || rt_epoll_set(RT_EPOLL_ADD, fd, RT_EPOLLIN) < 0 {
+      syscall(RT_SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    } else {
+      let mut c = rt_conn(fd)
+      c.open = true
+    }
+    i = i + 1
+  }
+}
+
+// 接続のためのバッファを用意する。DB の空きを待つ人が多いと頻繁に使うので、
+// 実メモリが 4 KiB で済んでいるものは、OS に返さずに使い回す。
+fn rt_take_in(mut c: RtConn) {
+  if rt_spare != 0 {
+    c.in_buf = rt_spare
+    rt_spare = load64(rt_spare)
+    rt_spare_count = rt_spare_count - 1
+  } else {
+    c.in_buf = rt_mmap(RT_IN_ALLOC)
+    if c.in_buf == 0 { return }
+  }
+  c.in_big = false
+  rt_busy = rt_busy + 1
+}
+
+fn rt_free_in(mut c: RtConn) {
+  if c.in_buf != 0 {
+    if c.in_big || rt_spare_count >= RT_MAX_SPARE {
+      rt_munmap(c.in_buf, RT_IN_ALLOC)
+    } else {
+      store64(c.in_buf, rt_spare)
+      rt_spare = c.in_buf
+      rt_spare_count = rt_spare_count + 1
+    }
+    c.in_buf = 0
+    rt_busy = rt_busy - 1
+  }
+  c.in_len = 0
+}
+
+fn rt_free_out(mut c: RtConn) {
+  if c.out_buf != 0 {
+    rt_munmap(c.out_buf, c.out_len)
+    c.out_buf = 0
+    rt_busy = rt_busy - 1
+  }
+}
+
+// epoll の監視から外す。相手が切れた接続は知らせが届き続けるので、読まない間は外しておく。
+fn rt_detach(fd: i64) {
+  let mut c = rt_conn(fd)
+  if c.detached { return }
+  c.detached = true
+  rt_epoll_set(RT_EPOLL_DEL, fd, 0)
+}
+
+fn rt_attach(fd: i64) {
+  let mut c = rt_conn(fd)
+  if !c.detached { return }
+  c.detached = false
+  rt_epoll_set(RT_EPOLL_ADD, fd, RT_EPOLLIN)
+}
+
+fn rt_drop(fd: i64) {
+  let mut c = rt_conn(fd)
+  rt_free_in(c)
+  rt_free_out(c)
+  c.closing = false
+  if c.waiting {
+    // 処理の途中。fd を返すと別の人の接続になりうるので、終わるまで持っておく。
+    rt_detach(fd)
+    c.dead = true
+    return
+  }
+  c.detached = false
+  c.dead = false
+  c.open = false
+  syscall(RT_SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+}
+
+fn rt_readable(fd: i64) {
+  let c = rt_conn(fd)
+  if c.waiting { // 次のリクエストか、切断。今の分が終わってから見る
+    rt_detach(fd)
+    return
+  }
+  let mut buf = rt_shared
+  if c.in_buf != 0 { buf = c.in_buf }
+  let n = syscall(RT_SYS_READ, fd, buf + c.in_len, RT_IN_SIZE - c.in_len, 0, 0, 0)
+  if n > 0 {
+    rt_process(fd, buf, c.in_len + n)
+  } else if n != -RT_EAGAIN && n != -RT_EINTR {
+    rt_drop(fd)
+  }
+}
+
+// 送る。送れた長さを返す。接続が切れていたら -1。
+fn rt_send(fd: i64, p: i64, size: i64) -> i64 {
+  let mut done = 0
+  while done < size {
+    // MSG_NOSIGNAL: 相手が切断済みでも、シグナルで殺されないようにする
+    let n = syscall(RT_SYS_SENDTO, fd, p + done, size - done, 0x4000, 0, 0)
+    if n > 0 {
+      done = done + n
+    } else if n == -RT_EAGAIN {
+      return done
+    } else if n != -RT_EINTR {
+      return -1
+    }
+  }
+  return done
+}
+
+fn rt_writable(fd: i64) {
+  let mut c = rt_conn(fd)
+  if c.out_buf == 0 {
+    rt_drop(fd)
+    return
+  }
+  let n = rt_send(fd, c.out_buf + c.out_off, c.out_len - c.out_off)
+  if n >= 0 {
+    c.out_off = c.out_off + n
+    if c.out_off < c.out_len { return }
+  }
+  if n < 0 || c.closing {
+    rt_drop(fd)
+    return
+  }
+  rt_free_out(c)
+  rt_epoll_set(RT_EPOLL_MOD, fd, RT_EPOLLIN)
+  if c.in_len > 0 && !c.waiting { rt_process(fd, c.in_buf, c.in_len) } // 待たせていた分
+}
+
+fn rt_conn_db(fd: i64) -> i64 {
+  let c = rt_conn(fd)
+  return c.db
+}
+
+// MySQL から何か届いたか、送れるようになった。
+fn rt_db_event(p: i64) {
+  let w = rt_worker(p)
+  if w.waiting { rt_resume(p) } else { rt_db_close_of(w) } // 何も頼んでいないのに届くのは、切断の知らせ
+}
+
+// レスポンスを送る。送りきれなければ、残りを取っておく。
+// 次のリクエストに進んでよければ true を返す。
+fn rt_deliver(fd: i64, p: i64, size: i64, closing: bool) -> bool {
+  let mut c = rt_conn(fd)
+  if c.out_buf != 0 { // 前のレスポンスを送りきれていない。その後ろにつなげる
+    let left = c.out_len - c.out_off
+    let joined = rt_mmap(left + size)
+    if joined == 0 {
+      rt_drop(fd)
+      return false
+    }
+    copy(joined, c.out_buf + c.out_off, left)
+    copy(joined + left, p, size)
+    rt_munmap(c.out_buf, c.out_len)
+    c.out_buf = joined
+    c.out_len = left + size
+    c.out_off = 0
+    c.closing = closing
+    return false
+  }
+  let sent = rt_send(fd, p, size)
+  if sent < 0 || sent == size && closing {
+    rt_drop(fd)
+    return false
+  }
+  if sent == size { return true }
+  // 相手の受け取りが遅い。送れるようになるまで、次は読まない。
+  let rest = size - sent
+  c.out_buf = rt_mmap(rest)
+  if c.out_buf == 0 {
+    rt_drop(fd)
+    return false
+  }
+  rt_busy = rt_busy + 1
+  copy(c.out_buf, p + sent, rest)
+  c.out_len = rest
+  c.out_off = 0
+  c.closing = closing
+  rt_epoll_set(RT_EPOLL_MOD, fd, RT_EPOLLOUT)
+  return false
+}
+
+// ログを書き切ってから、待たせていたレスポンスを送る。
+fn rt_flush() {
+  if rt_log != rt_log_base {
+    rt_write(1, make_str(rt_log_base, rt_log - rt_log_base))
+    rt_log = rt_log_base
+    rt_now = 0 // 書き込みを待つ間に、時間が進んだかもしれない
+  }
+  let mut i = 0
+  while i < rt_queued {
+    let q = rt_queue + i * 32
+    let fd = load64(q)
+    let flags = load64(q + 24)
+    let mut c = rt_conn(fd)
+    if flags & RT_Q_WORKER != 0 {
+      c.waiting = false
+      if c.dead { rt_drop(fd) } else { rt_attach(fd) }
+    }
+    // 閉じた接続には送らない。fd が別の人に渡るのは、次に接続を受け付けるときなので、まだ安全。
+    if c.open {
+      let ok = rt_deliver(fd, load64(q + 8), load64(q + 16), flags & RT_Q_CLOSE != 0)
+      if ok && flags & RT_Q_WORKER != 0 && c.in_len > 0 { rt_ready_push(fd) }
+    }
+    i = i + 1
+  }
+  rt_queued = 0
+  rt_out_free = rt_out_base
+}
+
+fn rt_enqueue(fd: i64, p: i64, size: i64, flags: i64) {
+  let q = rt_queue + rt_queued * 32
+  store64(q, fd)
+  store64(q + 8, p)
+  store64(q + 16, size)
+  store64(q + 24, flags)
+  rt_queued = rt_queued + 1
+}
+
+// 次のリクエストを処理するには、送信かログのバッファの空きが足りないか。
+fn rt_full() -> bool {
+  return rt_out - rt_out_base > RT_OUT_SIZE - RT_MAX_RESPONSE - 4096 || rt_log - rt_log_base > RT_LOG_SIZE - RT_MAX_LOG - 4096
+}
+
+// buf に届いている size バイトから、揃っているリクエストを全て処理する。
+fn rt_process(fd: i64, buf: i64, size: i64) {
+  let mut c = rt_conn(fd)
+  let mut off = 0
+  let mut closing = false
+  let mut more = true
+  store8(buf + size, 0) // 終わりの印
+  if size >= 4096 { c.in_big = true }
+  rt_started = 0
+  rt_blocked = false
+
+  while more {
+    more = false
+    let start = rt_out_free
+    let log_start = rt_log
+    rt_out = start
+    while off < size && !closing && rt_started == 0 {
+      if rt_full() {
+        more = true // バッファが埋まってきたので、先に送る
+        break
+      }
+      rt_close = rt_draining
+      let used = rt_request(buf + off, buf + size)
+      if used == 0 { break } // 続きが届くのを待つ
+      off = off + used
+      closing = rt_close && rt_started == 0
+    }
+
+    let total = rt_out - start
+    if rt_log != log_start && !more {
+      // ログを書いたので、レスポンスは待たせる。
+      if closing { rt_enqueue(fd, start, total, RT_Q_CLOSE) } else { rt_enqueue(fd, start, total, 0) }
+      rt_out_free = rt_out
+      break
+    }
+    if more { rt_flush() }
+    if total > 0 && !rt_deliver(fd, start, total, closing) {
+      if c.out_buf == 0 { // 接続を閉じた
+        if rt_started != 0 { rt_worker_release(rt_started) }
+        return
+      }
+      break
+    }
+  }
+  let started = rt_started
+  let blocked = rt_blocked
+  if started != 0 || blocked { c.waiting = true }
+
+  // 途中までしか届いていない分を取っておく。
+  let rest = size - off
+  if rest == 0 {
+    rt_free_in(c)
+  } else {
+    if c.in_buf == 0 { rt_take_in(c) }
+    if c.in_buf == 0 {
+      rt_drop(fd)
+    } else {
+      if c.in_buf != buf + off { copy(c.in_buf, buf + off, rest) }
+      c.in_len = rest
+      if rest >= 4096 { c.in_big = true }
+    }
+  }
+
+  if blocked {
+    c.since = rt_ticks()
+    rt_line_push(fd)
+  } else if started != 0 {
+    let mut w = rt_worker(started)
+    w.fd = fd
+    rt_resume(started)
+  }
+}
+
+// ---- リクエスト 1 つの処理 ----
+
+// 途中で読めない文字に当たった。届いた分の終わりなら続きを待ち、そうでなければ不正。
+fn rt_stop(p: i64, end: i64, start: i64) -> i64 {
+  if p == end && end - start <= RT_MAX_HEADER { return 0 }
+  rt_close = true
+  if p == end { rt_error(431, "HeaderTooLarge") } else { rt_error(400, "BadRequest") }
+  return end - start
+}
+
+fn rt_refuse(status: i64, name: str, used: i64) -> i64 {
+  rt_close = true
+  rt_error(status, name)
+  return used
+}
+
+// 英字の大文字と小文字を区別せずに比べる。name は小文字で渡す。
+fn rt_header_is(p: i64, size: i64, name: str) -> bool {
+  if size != name.len { return false }
+  let q = str_ptr(name)
+  if size >= 8 { // 8 文字ずつ。端数は、前と重ねて比べる
+    let lower = 0x2020202020202020
+    let mut i = 0
+    while i < size - 8 {
+      if load64(p + i) | lower != load64(q + i) { return false }
+      i = i + 8
+    }
+    return load64(p + size - 8) | lower == load64(q + size - 8)
+  }
+  if size >= 4 {
+    return load32(p) | 0x20202020 == load32(q) && load32(p + size - 4) | 0x20202020 == load32(q + size - 4)
+  }
+  let mut i = 0
+  while i < size {
+    if load8(p + i) | 32 != load8(q + i) { return false }
+    i = i + 1
+  }
+  return true
+}
+
+// start から end までに届いているデータから、リクエストを 1 つ処理する。
+// 使った長さを返す。まだ全部届いていなければ 0 を返す。
+fn rt_request(start: i64, end: i64) -> i64 {
+  // リクエスト行: POST /path HTTP/1.1
+  let mut p = scan_path(start)
+  while load8(p) == '?' { p = scan_path(p + 1) }
+  if load8(p) != ' ' || p == start { return rt_stop(p, end, start) }
+  let method = make_str(start, p - start)
+  p = p + 1
+
+  let path_start = p
+  p = scan_path(p)
+  let path = make_str(path_start, p - path_start)
+  while load8(p) > ' ' { p = p + 1 } // ? から後は使わない
+  if load8(p) != ' ' { return rt_stop(p, end, start) }
+  p = p + 1
+
+  if end - p < 10 { return rt_stop(end, end, start) }
+  let version = load64(p)
+  if version == 0x302e312f50545448 { // "HTTP/1.0"
+    rt_close = true
+  } else if version != 0x312e312f50545448 { // "HTTP/1.1"
+    return rt_stop(p, end, start)
+  }
+  p = p + 8
+  if load8(p) != '\r' || load8(p + 1) != '\n' { return rt_refuse(400, "BadRequest", end - start) }
+  p = p + 2
+
+  // ヘッダー。必要なものだけを見る。
+  let mut length = -1
+  rt_packed = false
+  rt_accepts_zstd = false
+  rt_bearer = 0
+  rt_key = 0
+  rt_has_player = false
+  rt_app_version = -1
+  while load8(p) != '\r' {
+    let name = p
+    p = scan_name(p)
+    if load8(p) != ':' || p == name { return rt_stop(p, end, start) }
+    let name_len = p - name
+    p = p + 1
+    while load8(p) == ' ' || load8(p) == '\t' { p = p + 1 }
+    let value = p
+    p = scan_line(p)
+    while load8(p) == '\t' { p = scan_line(p + 1) }
+    if load8(p) != '\r' { return rt_stop(p, end, start) }
+    if load8(p + 1) != '\n' { return rt_stop(p + 1, end, start) }
+    let mut value_end = p
+    while value_end > value && load8(value_end - 1) <= ' ' { value_end = value_end - 1 }
+    p = p + 2
+
+    if name_len < 10 || name_len > 17 { continue } // 使う名前は、どれもこの長さ
+
+    if name_len == 14 && rt_header_is(name, name_len, "content-length") {
+      let n = rt_length(value, value_end)
+      if n < 0 || length >= 0 && length != n { return rt_refuse(400, "BadRequest", end - start) }
+      length = n
+    } else if name_len == 17 && rt_header_is(name, name_len, "transfer-encoding") {
+      return rt_refuse(501, "ChunkedNotSupported", end - start)
+    } else if name_len == 10 && rt_header_is(name, name_len, "connection") {
+      if rt_header_is(value, value_end - value, "close") { rt_close = true }
+    } else if name_len == 16 && rt_header_is(name, name_len, "content-encoding") {
+      if rt_header_is(value, value_end - value, "zstd") {
+        rt_packed = true
+      } else if !rt_header_is(value, value_end - value, "identity") {
+        return rt_refuse(415, "UnsupportedEncoding", end - start)
+      }
+    } else if name_len == 13 && rt_header_is(name, name_len, "authorization") {
+      if value_end - value > 7 && rt_header_is(value, 7, "bearer ") {
+        rt_bearer = value + 7
+        rt_bearer_len = value_end - rt_bearer
+      }
+    } else if name_len == 15 && rt_header_is(name, name_len, "accept-encoding") {
+      rt_accepts_zstd = rt_has_zstd(value, value_end)
+    } else if name_len == 11 && rt_header_is(name, name_len, "app-version") {
+      rt_app_version = rt_read_version(value, value_end)
+    } else if name_len == 15 && rt_header_is(name, name_len, "idempotency-key") {
+      if value_end == value || value_end - value > 64 { return rt_refuse(400, "BadIdempotencyKey", end - start) }
+      rt_key = value
+      rt_key_len = value_end - value
+    }
+  }
+  if load8(p + 1) != '\n' { return rt_stop(p + 1, end, start) }
+  p = p + 2
+  if p - start > RT_MAX_HEADER { return rt_refuse(431, "HeaderTooLarge", end - start) }
+
+  // 本文
+  let post = method == "POST"
+  if length < 0 {
+    if post { return rt_refuse(411, "LengthRequired", end - start) }
+    length = 0
+  }
+  if length > RT_MAX_BODY { return rt_refuse(413, "BodyTooLarge", end - start) }
+  if end - p < length { return 0 }
+  let used = p + length - start
+  if !post {
+    rt_error(405, "MethodNotAllowed")
+    return used
+  }
+  let route = rt_route(path)
+  if route < 0 {
+    rt_error(404, "NotFound")
+    return used
+  }
+
+  if rt_app_version < rt_min_version() && rt_min_version() > 0 { // 古いアプリには、更新を促す
+    rt_error(426, "UpdateRequired")
+    return used
+  }
+
+  if rt_route_db(route) {
+    if rt_turn == 2 || rt_line_count >= RT_MAX_WAITING && rt_turn == 0 {
+      rt_turn = 0
+      rt_error(503, "Busy")
+      return used
+    }
+    rt_started = rt_worker_take(route, path, p, length)
+    if rt_started != 0 { return used }
+    rt_blocked = true
+    return 0
+  }
+
+  // 本文の直後に終わりの印を置く。次のリクエストの先頭かもしれないので、後で戻す。
+  let body_end = p + length
+  let kept = load8(body_end)
+  store8(body_end, 0)
+  rt_js = p
+  rt_js_end = body_end
+  rt_arena = rt_arena_base
+
+  // 先にヘッダーを書き、長さは後から埋める。
+  let head = rt_out
+  rt_out_end = rt_out + RT_MAX_RESPONSE
+  rt_put_head(200)
+  let body = rt_out
+  let log_start = rt_log
+  rt_log_end_limit = rt_log + RT_MAX_LOG
+  if try_call(route) {
+    rt_out = head
+    rt_log = log_start // 失敗したので、起きなかったことにする
+    if rt_fail_name.len == 0 { rt_error(500, "Internal") } else { rt_error(rt_status, rt_fail_name) }
+  } else {
+    rt_seal(head, body)
+  }
+  store8(body_end, kept)
+  return used
+}
+
+// 書き終えたレスポンスを、必要なら圧縮し、長さを埋める。
+fn rt_seal(head: i64, body: i64) {
+  if rt_accepts_zstd && rt_out - body >= RT_MIN_PACK { rt_pack(head, body) } else { rt_fill_length(body) }
+}
+
+// 圧縮された本文を展開し、JSON を読む場所をそちらに切り替える。
+fn rt_unpack() {
+  let n = rt_unzstd(rt_js, rt_js_end - rt_js, rt_unpacked, RT_MAX_BODY)
+  rt_js = rt_unpacked
+  rt_js_end = rt_unpacked + n
+  store8(rt_js_end, 0)
+}
+
+// body から rt_out までのレスポンスを圧縮する。小さくならなければ、そのままにする。
+fn rt_pack(head: i64, body: i64) {
+  let size = rt_out - body
+  let n = rt_zstd(body, size)
+  if n >= size {
+    rt_fill_length(body)
+    return
+  }
+  rt_out = head
+  rt_put_head(200)
+  rt_out = rt_out - 2 // 最後の空行の前に、もう 1 つヘッダーを足す
+  rt_put("Content-Encoding: zstd\r\n\r\n")
+  rt_format_i64(rt_out - 28, n)
+  copy(rt_out, rt_zc_out, n)
+  rt_out = rt_out + n
+}
+
+// Accept-Encoding の、カンマで区切られた並びに zstd があるか。
+// 優先度 (;q=) が付いていたら、圧縮しないほうが安全なので、ないものとみなす。
+fn rt_has_zstd(start: i64, end: i64) -> bool {
+  let mut p = start
+  while p < end {
+    while p < end && (load8(p) == ' ' || load8(p) == ',' || load8(p) == '\t') { p = p + 1 }
+    let name = p
+    while p < end && load8(p) != ',' { p = p + 1 }
+    let mut stop = p
+    while stop > name && load8(stop - 1) <= ' ' { stop = stop - 1 }
+    if rt_header_is(name, stop - name, "zstd") { return true }
+  }
+  return false
+}
+
+global rt_app_version: i64 // 届いた App-Version。なければ -1
+
+// 1.4.0 を読み、大小を比べられる 1 つの整数にする。形が違えば -1。
+fn rt_read_version(start: i64, end: i64) -> i64 {
+  let mut total = 0
+  let mut p = start
+  let mut part = 0
+  while part < 3 {
+    let from = p
+    while p < end && load8(p) != '.' { p = p + 1 }
+    let n = rt_length(from, p)
+    if n < 0 || n > 65535 || part < 2 && p == end || part == 2 && p != end { return -1 }
+    total = total << 16 | n
+    p = p + 1
+    part = part + 1
+  }
+  return total
+}
+
+fn rt_length(start: i64, end: i64) -> i64 {
+  if start == end || end - start > 15 { return -1 }
+  let mut v = 0
+  let mut p = start
+  while p < end {
+    if !rt_is_digit(load8(p)) { return -1 }
+    v = v * 10 + (load8(p) - '0')
+    p = p + 1
+  }
+  return v
+}
+
+// 長さの欄は空白にしておく。値の前の空白は、HTTP の仕様で許されている。
+fn rt_put_head(status: i64) {
+  if status == 200 {
+    rt_put("HTTP/1.1 200 OK\r\n")
+  } else {
+    rt_put("HTTP/1.1 ")
+    rt_put_i32(status)
+    rt_put(" Error\r\n")
+  }
+  if status == 503 { rt_put("Retry-After: 1\r\n") }
+  if rt_close { rt_put("Connection: close\r\n") }
+  if rt_master != 0 { // 版が変わったことに、クライアントが気づけるように
+    rt_put("Master-Version: ")
+    rt_put(master_version())
+    rt_put("\r\n")
+  }
+  rt_put("Content-Type: application/json\r\nContent-Length:           \r\n\r\n")
+}
+
+fn rt_fill_length(body: i64) { rt_format_i64(body - 4, rt_out - body) }
+
+// {"error":"Name"} を返す。
+fn rt_error(status: i64, name: str) {
+  rt_out_end = rt_out + 4096
+  rt_put_head(status)
+  let body = rt_out
+  rt_put("{\"error\":")
+  rt_put_str(name)
+  rt_put("}")
+  rt_fill_length(body)
+}
