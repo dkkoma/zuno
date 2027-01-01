@@ -53,5 +53,8 @@ go run ./cmd/zuno asm examples/hello.zn      # アセンブリを見る
 go test ./...                 # 全部。Docker を使う。1 分弱
 bench/run.sh                  # CPU だけの API を Go と比べる
 bench/mysql.sh                # 計測用の MySQL を準備する
+bench/gacha.sh                # MySQL を使うガチャを Go と比べる
 bench/soak.sh 5m              # でたらめなリクエストを流し続け、メモリの増え方を見る
 ```
+
+Mac では変換を通すので、時間は目安になる。本物の x86-64 の値は、GitHub Actions の `measure` を手動で動かして測る。
