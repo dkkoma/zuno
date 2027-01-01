@@ -1,0 +1,30 @@
+// 性能比較用の API。同じ動きをする Go 版が bench/goapi にある。
+struct Item { id: i64, name: str, count: i32, rare: bool }
+
+api /add (a: i64, b: i64) -> { sum: i64 } {
+  return { sum: a + b }
+}
+
+// 所持品を受け取り、個数を 2 倍にして返す。
+api /items (items: [Item; ..32]) -> { items: [Item; ..32], total: i64 } {
+  let mut out: [Item; ..32] = []
+  let mut total = 0
+  let mut i = 0
+  while i < items.len {
+    let it = items[i]
+    let count = it.count * 2
+    total = total + count
+    out.push({ id: it.id, name: it.name, count, rare: it.rare })
+    i = i + 1
+  }
+  return { items: out, total }
+}
+
+event Played { stage: i32, score: i64, combo: i32 }
+
+// トークンを確かめ、分析ログを標準出力に書いてから返す。
+api /play (stage: i32, score: i64, combo: i32) -> { stage: i32, total: i64 } auth player {
+  let total = score + combo * 100
+  log Played { stage, score: total, combo }
+  return { stage, total }
+}
