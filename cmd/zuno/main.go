@@ -24,6 +24,7 @@ const usage = `使い方:
   zuno asm   <file.zn>   アセンブリを表示する
   zuno build <file.zn>   build/ に Linux x86-64 の実行ファイルを作る
   zuno schema <file.zn>  table を MySQL に作るための SQL を表示する
+  zuno cost  <file.zn>   api ごとに、MySQL との往復、行の数、応答の大きさの上限を表示する
   zuno sdk   <file.zn>   Godot から api を呼ぶための GDScript を表示する
   zuno run   <file.zn>   build した後、空のコンテナで実行する
                          (api があれば localhost:18080 で待ち受ける。番号は環境変数 PORT で変えられる)
@@ -46,7 +47,7 @@ func main() {
 }
 
 func run(command, path string) error {
-	if command != "asm" && command != "build" && command != "run" && command != "schema" && command != "sdk" {
+	if command != "asm" && command != "build" && command != "run" && command != "schema" && command != "cost" && command != "sdk" {
 		return fmt.Errorf("不明なコマンドです: %s\n%s", command, usage)
 	}
 	prog, err := compile(path)
@@ -59,6 +60,9 @@ func run(command, path string) error {
 		return nil
 	case "schema":
 		fmt.Print(prog.schema)
+		return nil
+	case "cost":
+		fmt.Print(costTable(prog.costs))
 		return nil
 	case "sdk":
 		// 検査では構文木が書き換わるので、元の形をもう一度読む。
@@ -128,6 +132,7 @@ type program struct {
 	db     bool // データベースを使うか
 	master bool // マスターデータを使うか
 	schema string
+	costs  []check.Cost
 }
 
 // compile は、ソースファイルをアセンブリに変換する。
@@ -180,7 +185,8 @@ func compileSource(path, src string, sys bool) (*program, error) {
 	}
 
 	// 3. 意味の検査
-	if err := check.File(file); err != nil {
+	costs, err := check.File(file)
+	if err != nil {
 		return nil, err
 	}
 	// 4. 構文木 -> アセンブリ
@@ -188,5 +194,5 @@ func compileSource(path, src string, sys bool) (*program, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &program{asm, server, token, db, master, schema}, nil
+	return &program{asm, server, token, db, master, schema, costs}, nil
 }

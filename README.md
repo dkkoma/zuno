@@ -14,6 +14,7 @@
 go run ./cmd/zuno run examples/gacha.zn      # 使い捨ての MySQL を用意し、localhost:18080 で動かす
 go run ./cmd/zuno build examples/gacha.zn    # build/gacha を作る
 go run ./cmd/zuno schema examples/gacha.zn   # テーブルを作る SQL
+go run ./cmd/zuno cost examples/gacha.zn     # api ごとの、往復、行の数、応答の大きさの上限
 go run ./cmd/zuno sdk examples/gacha.zn      # Godot から呼ぶための GDScript
 go run ./cmd/zuno asm examples/hello.zn      # アセンブリを見る
 ```

@@ -536,17 +536,8 @@ func (g *generator) fixed(t *syntax.TypeExpr) (size int, ok bool) {
 		size, ok = g.fixed(present(t))
 		return max(size, len("null")), ok
 	}
-	switch t.Name {
-	case "i64":
-		return len(`"-9223372036854775808"`), true
-	case "i32":
-		return len("-2147483648"), true
-	case "bool":
-		return len("false"), true
-	case "Instant":
-		return len(`"2027-01-01T00:00:00.000Z"`), true
-	case "GameDay":
-		return len(`"2027-01-01"`), true
+	if size := syntax.JSONSize(t.Name); size > 0 {
+		return size, true
 	}
 	if t.Elem != nil || g.structs[t.Name] == nil {
 		return 0, false

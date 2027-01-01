@@ -1,6 +1,7 @@
 package check
 
 import (
+	"fmt"
 	"strings"
 
 	"zuno/internal/syntax"
@@ -23,6 +24,7 @@ const maxTrips = 2
 type progress struct {
 	trips int        // 読むための往復の数
 	wrote syntax.Pos // 最初に書いた場所。まだなら空
+	work             // した仕事の量 (cost.go)
 }
 
 func later(a, b progress) progress {
@@ -30,6 +32,7 @@ func later(a, b progress) progress {
 		a.wrote = b.wrote
 	}
 	a.trips = max(a.trips, b.trips)
+	a.work = a.work.each(b.work, larger)
 	return a
 }
 
@@ -39,22 +42,28 @@ type order struct {
 	now   progress
 	exits []*progress // 呼び出しの内側ほど後ろ。return したときの状態を集める
 	fresh map[*syntax.Local]bool
+	known map[*syntax.Local]limits // 範囲の分かっている変数
+	saves bool                     // 確保した行を変更するか
+	why   []string                 // 量が決まらない理由
 	err   error
 }
 
 // order は、全ての api を調べ、最初に見つけた誤りを返す。batch の後に呼ぶ。
-func (c *checker) order() error {
-	for _, fn := range c.file.Funcs {
-		if fn.Sys || !strings.HasPrefix(fn.Name, "rt_api_") {
+func (c *checker) order() (costs []Cost, err error) {
+	for i, api := range c.file.APIs {
+		fn := c.funcs[fmt.Sprintf("rt_api_%d", i)]
+		if fn == nil || fn.Sys {
 			continue
 		}
-		o := &order{c: c, fresh: map[*syntax.Local]bool{}}
+		o := &order{c: c, fresh: map[*syntax.Local]bool{}, known: map[*syntax.Local]limits{}}
+		o.numbers(api, fn)
 		o.call(fn)
 		if o.err != nil {
-			return o.err
+			return nil, o.err
 		}
+		costs = append(costs, o.cost(api))
 	}
-	return nil
+	return costs, nil
 }
 
 func (o *order) call(fn *syntax.Func) {
@@ -95,6 +104,7 @@ func (o *order) stmts(list []syntax.Stmt) (ends bool) {
 			o.exprs(s.Call)
 		case *syntax.Let:
 			o.exprs(s.Value)
+			o.learn(s.Local, s.Value)
 			switch s.Value.(type) {
 			case *syntax.Record, *syntax.ListLit: // これから insert する行など。変更しても、まだ書いていない
 				o.fresh[s.Local] = true
@@ -102,15 +112,26 @@ func (o *order) stmts(list []syntax.Stmt) (ends bool) {
 		case *syntax.Assign:
 			o.exprs(s.Target, s.Value)
 			if o.savedRow(s.Target) {
+				o.saves = true
 				o.write(s.Pos)
 			}
 		case *syntax.While: // 中では読めないので、1 周だけ調べれば足りる。1 周もしないこともある
 			o.exprs(s.Cond)
 			before := o.now
+			exit := o.exits[len(o.exits)-1]
+			left := *exit
+			n := o.rounds(s)
 			o.loops++
 			o.stmts(s.Body)
 			o.loops--
+			if n == Unknown && o.now.work != before.work {
+				o.because(s.Pos, "繰り返しの回数が決まりません。回数を api の引数で受け取るなら、型を i32(1..10) のように書くと決まります")
+			}
 			o.now = later(before, o.now)
+			o.now.work = repeat(before.work, o.now.work, n)
+			if *exit != left { // 途中の return は、最後の周かもしれない
+				exit.work = exit.work.each(o.now.work, larger)
+			}
 		case *syntax.Return:
 			if s.Value != nil {
 				o.exprs(s.Value)
@@ -138,13 +159,19 @@ func (o *order) visit(call *syntax.Call) {
 		o.read(call.Pos)
 	case call.Table == nil:
 		if !call.Func.Sys {
+			for i, p := range call.Func.ParamLocals {
+				o.learn(p, call.Args[i])
+			}
 			o.call(call.Func)
 		}
 	case strings.HasPrefix(call.Name, "rt_take_"): // 往復は rt_db_group で数えた
+		o.countRead(call)
 	case readCall(call):
 		o.read(call.Pos)
+		o.countRead(call)
 	default:
 		o.write(call.Pos)
+		o.countWrite(call)
 	}
 }
 

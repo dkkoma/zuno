@@ -3,6 +3,7 @@
 //	db load  <URL> <人数> <回数> <同時に送る数>   成功するまで再送しながら /buy を呼ぶ
 //	db swap  <URL> <人数> <回数>                 互いに逆の順番で行を確保する /give を呼ぶ
 //	db proxy <待ち受け> <MySQL> <間隔>            間隔ごとに、COMMIT の前か後で接続を切る中継
+//	db tap <待ち受け> <MySQL>                     SQL を 1 回送るごとに、1 行書く中継
 package main
 
 import (
@@ -35,6 +36,8 @@ func main() {
 		swap(os.Args[2], num(3), num(4))
 	case "proxy":
 		proxy(os.Args[2], os.Args[3], int64(num(4)))
+	case "tap":
+		tap(os.Args[2], os.Args[3])
 	}
 }
 
@@ -208,6 +211,46 @@ func proxy(listen, server string, every int64) {
 					return
 				}
 				if _, err := down.Write(buf[:n]); err != nil {
+					return
+				}
+			}
+		}()
+	}
+}
+
+// tap は、そのまま中継しながら、COM_QUERY (3) の先頭を見るたびに 1 行書く。
+// 返事を待ってから次を送るので、行の数が、往復の数になる。
+func tap(listen, server string) {
+	l, err := net.Listen("tcp", listen)
+	if err != nil {
+		fatal("%v", err)
+	}
+	for {
+		down, err := l.Accept()
+		if err != nil {
+			fatal("%v", err)
+		}
+		up, err := net.Dial("tcp", server)
+		if err != nil {
+			fatal("%v", err)
+		}
+		go func() {
+			defer down.Close()
+			io.Copy(down, up)
+		}()
+		go func() {
+			defer up.Close()
+			head := make([]byte, 5)
+			for {
+				if _, err := io.ReadFull(down, head); err != nil {
+					return
+				}
+				size := int64(head[0]) | int64(head[1])<<8 | int64(head[2])<<16
+				if head[3] == 0 && head[4] == 3 {
+					fmt.Println("SQL", size)
+				}
+				up.Write(head)
+				if _, err := io.CopyN(up, down, size-1); err != nil {
 					return
 				}
 			}

@@ -89,8 +89,8 @@ type checker struct {
 	values
 }
 
-// File は構文木を検査し、最初に見つけた誤りを返す。
-func File(file *syntax.File) error {
+// File は構文木を検査し、最初に見つけた誤りを返す。なければ、api ごとの仕事の量の上限を返す。
+func File(file *syntax.File) ([]Cost, error) {
 	c := &checker{
 		file:    file,
 		funcs:   map[string]*syntax.Func{},
@@ -100,15 +100,15 @@ func File(file *syntax.File) error {
 		globals: map[string]*syntax.Global{},
 	}
 	if err := c.declare(); err != nil {
-		return err
+		return nil, err
 	}
 	for _, fn := range file.Funcs {
 		if err := c.funcBody(fn); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := c.noRecursion(); err != nil {
-		return err
+		return nil, err
 	}
 	c.dropClones()
 	for _, fn := range file.Funcs {

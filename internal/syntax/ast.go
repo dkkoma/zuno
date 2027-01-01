@@ -129,6 +129,17 @@ type TypeExpr struct {
 	Fields []*Field // { a: i64 } のような名前のない構造体
 }
 
+// JSONSize は、長さの決まっている型の値を JSON で書いたときの、最大の長さ。決まっていなければ 0。
+func JSONSize(name string) int {
+	return map[string]int{
+		"i64":     len(`"-9223372036854775808"`),
+		"i32":     len("-2147483648"),
+		"bool":    len("false"),
+		"Instant": len(`"2027-01-01T00:00:00.000Z"`),
+		"GameDay": len(`"2027-01-01"`),
+	}[name]
+}
+
 func (t *TypeExpr) String() string {
 	if t.Opt {
 		inner := *t

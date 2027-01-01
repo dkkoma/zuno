@@ -241,7 +241,7 @@ var toolBinary = sync.OnceValues(func() ([]byte, error) {
 		}
 		file.Add(lib)
 	}
-	if err := check.File(file); err != nil {
+	if _, err := check.File(file); err != nil {
 		return nil, err
 	}
 	dir, err := os.MkdirTemp("", "zuno-tool-")

@@ -103,7 +103,8 @@ fn is_open(banner: Banner) -> bool { return banner.starts <= now() && now() < ba
 
 // この中の変更は、全部まとめて確定するか、全部なかったことになる。
 // idempotent を付けると、通信が切れて送り直されても、1 回しか引かれない。
-api /gacha/draw (banner_id: i32, count: i32) -> { items: [Item; ..10], gems: i32 } auth player_id idempotent {
+// count の範囲を型に書くと、繰り返しの回数の上限が決まり、zuno cost で最悪の仕事の量が分かる。
+api /gacha/draw (banner_id: i32, count: i32(1..10)) -> { items: [Item; ..10], gems: i32 } auth player_id idempotent {
   require count == 1 || count == 10 else fail BadCount
   let banner = Banner.get(banner_id) else fail UnknownBanner
   require is_open(banner) else fail BannerClosed
