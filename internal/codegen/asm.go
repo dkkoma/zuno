@@ -350,7 +350,7 @@ rt_try_end:
   pop r12
   pop rbx
   pop rbp
-  ret
+RETURN_FROM_TRY
 
 # 今の続きを rdi の場所に覚え、rsi が指す別のスタックの続きから再開する。
 # 関数は rbx, rbp, r12 から r15 を元に戻す約束なので、それだけを積んでおけばよい。
@@ -370,7 +370,8 @@ rt_switch_stack:
   pop r12
   pop rbx
   pop rbp
-  ret
+  pop rcx                           # ret を使わない理由は codegen.go の jumpBack
+  jmp rcx
 
 # C の約束で作られた関数 rdi(rsi, r8) を呼ぶ。相手は、スタックが 16 の倍数にそろっていると思っている。
 rt_call_clock:

@@ -20,7 +20,8 @@ import (
 )
 
 type gen struct {
-	text, data strings.Builder
+	data       strings.Builder
+	funcs      []compiled
 	labels     int
 	reads      map[string]*regs  // 関数の名前 -> 引数を受け取るレジスタ
 	strs       map[string]string // 文字列 -> データの名前
@@ -40,6 +41,12 @@ type gen struct {
 	code      []*ins
 	epilogue  func()
 	decide    *branch // 埋め込んだ関数の return で、値を作らずに直接飛ぶ先
+}
+
+// compiled は、アセンブリにし終えた関数。
+type compiled struct {
+	name string
+	code []*ins
 }
 
 // trap は、実行時エラーのときに飛ぶ先。
@@ -77,14 +84,61 @@ func LinuxAMD64(file *syntax.File) string {
 	for _, v := range file.Globals {
 		fmt.Fprintf(&bss, "g_%s: .zero %d\n", v.Name, v.Type.Words()*8)
 	}
-	middle := noTry
-	if len(file.APIs) > 0 {
-		middle = try
+	waits := waiting(g.funcs)
+	var text strings.Builder
+	if len(file.APIs) == 0 {
+		text.WriteString(noTry)
+	} else if waits["zn_rt_call"] {
+		text.WriteString(strings.Replace(try, "RETURN_FROM_TRY", jumpBack, 1))
+	} else {
+		text.WriteString(strings.Replace(try, "RETURN_FROM_TRY", "  ret", 1))
 	}
-	return startup + middle + g.text.String() +
+	for _, f := range g.funcs {
+		fmt.Fprintf(&text, "\n%s:\n", f.name)
+		for _, x := range f.code {
+			if x.op == "ret" && waits[f.name] {
+				text.WriteString(jumpBack + "\n")
+			} else {
+				text.WriteString(x.String() + "\n")
+			}
+		}
+	}
+	return startup + text.String() +
 		"\n.section .rodata\n" + g.data.String() +
 		"\n.section .bss\n.balign 8\n" + bss.String() +
 		"\n.section .note.GNU-stack,\"\",@progbits\n" // スタック上のコード実行を禁止する
+}
+
+// jumpBack は、ret と同じ所へ、普通のジャンプで戻る。
+//
+// CPU は call のたびに戻り先を内部に積み、ret のときに 1 つ取り出して、先回りして進む。
+// スタックを取り替えるとこの対応がずれ、その後の ret が、重なっている関数の数だけ外れ続ける。
+// 普通のジャンプは、それまでの道のりから行き先を予測する別の仕組みを使うので、ずれない。
+const jumpBack = "  pop rcx\n  jmp rcx"
+
+// waiting は、途中でスタックを取り替えるかもしれない関数を探す。これらは ret の代わりに jumpBack で戻る。
+// 呼ぶ側も必ずここに入るので、ret を使う関数の途中で、対応がずれることはない。
+func waiting(funcs []compiled) map[string]bool {
+	callers := map[string][]string{"zn_rt_call": {"rt_try"}} // rt_try だけはアセンブリで書いてある
+	for _, f := range funcs {
+		for _, x := range f.code {
+			if x.op == "call" || x.op == "jmp" {
+				callers[x.args[0]] = append(callers[x.args[0]], f.name)
+			}
+		}
+	}
+	found := map[string]bool{}
+	var visit func(name string)
+	visit = func(name string) {
+		for _, caller := range callers[name] {
+			if !found[caller] {
+				found[caller] = true
+				visit(caller)
+			}
+		}
+	}
+	visit("rt_switch_stack")
+	return found
 }
 
 // ---- 出力の部品 ----
@@ -270,10 +324,7 @@ func (g *gen) fn(fn *syntax.Func) {
 		g.op("mov edx, %d", len(t.msg))
 		g.op("jmp rt_panic")
 	}
-	fmt.Fprintf(&g.text, "\nzn_%s:\n", fn.Name) // zn_ を付けて、アセンブリ側の名前との衝突を防ぐ
-	for _, x := range frameless(optimize(g.code)) {
-		g.text.WriteString(x.String() + "\n")
-	}
+	g.funcs = append(g.funcs, compiled{"zn_" + fn.Name, frameless(optimize(g.code))}) // zn_ を付けて、アセンブリ側の名前との衝突を防ぐ
 }
 
 // ---- 文 ----
