@@ -47,6 +47,8 @@ go run ./cmd/zuno asm examples/hello.zn      # アセンブリを見る
 
 設計の理由と計測の結果は [docs/design.md](docs/design.md) にある。
 
+言語が禁止していることの一覧と、Go・Rust ではいつ気づくか、実行時の検査の差は [docs/constraints.md](docs/constraints.md) にある。
+
 ## テストと計測
 
 ```
