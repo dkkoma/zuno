@@ -95,16 +95,35 @@ func serve(c net.Conn) {
 			if k := bytes.IndexByte(id, ' '); k > 0 {
 				id = id[:k]
 			}
-			out = packet(out, &seq, 3)
-			for range 3 {
+			list, _, _ := bytes.Cut(sql[len("SELECT "):], []byte(" FROM "))
+			columns := bytes.Count(list, []byte(",")) + 1
+			rows := []string{"1", "2", "3", "4"}
+			if bytes.Contains(list, []byte("`name`")) {
+				rows = rows[:1]
+			}
+			out = packet(out, &seq, byte(columns))
+			for range columns {
 				out = packet(out, &seq, column...)
 			}
-			if bytes.HasPrefix(sql, []byte("SELECT `id`")) {
-				out = packet(out, &seq, text(string(id), "勇者", "1999999999")...)
-			} else {
-				for _, item := range []string{"1", "2", "3", "4"} {
-					out = packet(out, &seq, text(string(id), item, "12345")...)
+			for _, item := range rows {
+				var row [8]string
+				n := 0
+				for name := range bytes.SplitSeq(list, []byte(",")) {
+					switch string(name) {
+					case "`name`":
+						row[n] = "勇者"
+					case "`gems`":
+						row[n] = "1999999999"
+					case "`item_id`":
+						row[n] = item
+					case "`count`":
+						row[n] = "12345"
+					default: // `id` か `player_id`
+						row[n] = string(id)
+					}
+					n++
 				}
+				out = packet(out, &seq, text(row[:n]...)...)
 			}
 			out = packet(out, &seq, end...)
 		}

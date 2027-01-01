@@ -261,9 +261,9 @@ func (d *Draw) Start(now time.Time) {
 	}
 	if d.path == 'h' {
 		d.begin()
-		d.sql("SELECT `id`,`name`,`gems` FROM `Player` WHERE `id`=")
+		d.sql("SELECT `name`,`gems` FROM `Player` WHERE `id`=")
 		d.sqlInt(d.player)
-		d.sql(";SELECT `player_id`,`item_id`,`count` FROM `PlayerItem` WHERE `player_id`=")
+		d.sql(";SELECT `item_id`,`count` FROM `PlayerItem` WHERE `player_id`=")
 		d.sqlInt(d.player)
 		d.sql(" ORDER BY `player_id`,`item_id` LIMIT 101")
 		d.end()
@@ -333,7 +333,7 @@ func (d *Draw) Start(now time.Time) {
 	} else {
 		d.sql("BEGIN;")
 	}
-	d.sql("SELECT `id`,`name`,`gems` FROM `Player` WHERE `id`=")
+	d.sql("SELECT `name`,`gems` FROM `Player` WHERE `id`=")
 	d.sqlInt(d.player)
 	d.sql(" FOR UPDATE")
 	d.end()
@@ -379,7 +379,7 @@ func (d *Draw) Next() bool {
 	if EarlyKey {
 		r.ok()
 	}
-	r.columns(3)
+	r.columns(2)
 	row := r.row()
 	if row != nil {
 		r.packet()
@@ -391,7 +391,6 @@ func (d *Draw) Next() bool {
 		d.fail("503", "Unavailable")
 		return true
 	}
-	_, row = field(row)
 	_, row = field(row)
 	gems, _ := field(row)
 	d.gems = number(gems) - int64(d.count)*int64(d.banner.Cost)
@@ -510,7 +509,7 @@ func (d *Draw) appendItems(out []byte) []byte {
 }
 
 func (d *Draw) home(r *rows) bool {
-	r.columns(3)
+	r.columns(2)
 	row := r.row()
 	if row != nil {
 		r.packet()
@@ -523,7 +522,9 @@ func (d *Draw) home(r *rows) bool {
 		d.fail("503", "Unavailable")
 		return true
 	}
-	id, row := field(row)
+	// 数字は整数に直さず、届いた文字のまま写す。zuno は整数として読み、範囲も確かめてから書く。
+	var buf [20]byte
+	id := strconv.AppendInt(buf[:0], d.player, 10)
 	name, row := field(row)
 	gems, _ := field(row)
 	start := d.head()
@@ -534,18 +535,17 @@ func (d *Draw) home(r *rows) bool {
 	d.Out = append(d.Out, `,"gems":`...)
 	d.Out = append(d.Out, gems...)
 	d.Out = append(d.Out, `},"items":[`...)
-	r.columns(3)
+	r.columns(2)
 	first := true
 	for row := r.row(); row != nil; row = r.row() {
 		if !first {
 			d.Out = append(d.Out, ',')
 		}
 		first = false
-		player, row := field(row)
 		item, row := field(row)
 		count, _ := field(row)
 		d.Out = append(d.Out, `{"player_id":"`...)
-		d.Out = append(d.Out, player...)
+		d.Out = append(d.Out, id...)
 		d.Out = append(d.Out, `","item_id":`...)
 		d.Out = append(d.Out, item...)
 		d.Out = append(d.Out, `,"count":`...)
