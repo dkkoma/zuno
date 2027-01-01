@@ -231,11 +231,21 @@ type (
 		Cond       Expr
 		Then, Else []Stmt
 	}
-	// While は while cond { }。
+	// For は for name in list { } か for name in from..to { }。
+	// check が、下の While を使った形に置き換える。
+	For struct {
+		Pos
+		Name string // _ なら、変数を作らない
+		From Expr   // リストのほうなら nil
+		X    Expr   // リストか、終わりの番号 (含まない)
+		Body []Stmt
+	}
+	// While は while cond { }。ランタイム専用。アプリでは For を使う。
 	While struct {
 		Pos
 		Cond Expr
 		Body []Stmt
+		Next []Stmt // 1 周の最後にすること。continue でも飛ばさない。For から作ったときだけ使う
 	}
 	// Return は return value。
 	Return struct {
@@ -321,6 +331,7 @@ type (
 	Index struct {
 		Typed
 		X, I Expr
+		Safe bool // 必ず範囲の中だと分かっているか。check が埋める
 	}
 	// Record は { a: 1, b }。型は、置かれた場所から決まる。
 	Record struct {

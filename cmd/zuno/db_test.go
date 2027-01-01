@@ -84,22 +84,15 @@ api /items/add (id: i64, item_id: i32, count: i32) -> { now: i32 } {
   return { now: item.count }
 }
 api /items/many (id: i64, n: i32, ok: bool) {
-  let mut i = 0
-  while i < n {
+  for i in 0..n {
     PlayerItem.add({ player_id: id, item_id: i, count: 1 })
-    i = i + 1
   }
   require ok else fail Canceled
 }
-api /deep (id: i64) {
-  let player = Player.lock(id) else fail NoPlayer
-  deep(id)
-}
-fn deep(n: i64) { deep(n) }
 api /huge (id: i64) {
   let player = Player.lock(id) else fail NoPlayer
   let mut s = "x"
-  while true { s = s + s }
+  for _ in 0..100 { s = s + s }
 }
 api /items/clash (id: i64) {
   let item = PlayerItem.lock(id, 1) else fail NoItem
@@ -124,7 +117,9 @@ api /give (to: i64, gems: i32) auth id idempotent {
 }
 api /hello (size: i32) -> { s: str } auth id idempotent {
   let mut s = "あいうえお"
-  while s.len < size { s = s + s }
+  for _ in 0..20 {
+    if s.len < size { s = s + s }
+  }
   return { s }
 }
 `
@@ -289,7 +284,6 @@ func TestDB(t *testing.T) {
 		{"たくさん足す", "/items/many", `{"id":1,"n":3000,"ok":true}`, 200, `{}`},
 		{"上限より多い行", "/player", `{"id":1}`, 500, internal},
 		{"その後も動く", "/player", `{"id":5}`, 200, `{"player":{"id":"5","name":"あいうえおかきくけこさしすせそたちつてと","gems":1000000,"vip":false,"total":"0"},"items":[]}`},
-		{"深すぎる再帰", "/deep", `{"id":1}`, 500, internal},
 		{"メモリの上限", "/huge", `{"id":1}`, 500, internal},
 		{"行は解放されている", "/rename", `{"id":1,"name":"a","vip":false,"total":0}`, 200, `{"player":{"id":"1","name":"a","gems":999998,"vip":false,"total":"0"}}`},
 		{"lock した行に add", "/items/clash", `{"id":1}`, 500, internal},

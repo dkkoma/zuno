@@ -3,7 +3,6 @@
 
 // アセンブリの _start が値を入れる
 global rt_start_sp: i64
-global rt_stack_limit: i64
 global rt_arena_base: i64 // アリーナの先頭
 global rt_arena: i64      // 次に使う場所
 global rt_arena_end: i64

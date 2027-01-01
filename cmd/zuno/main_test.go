@@ -67,7 +67,7 @@ func TestCompileErrors(t *testing.T) {
 		{"変更できない構造体", "struct P { x: i64 }\nfn main() {\n let p: P = { x: 1 }\n p.x = 2\n}", "4:2: 変数 p は変更できません"},
 		{"変更できないものを mut に渡す", "struct P { x: i64 }\nfn main() {\n let p: P = { x: 1 }\n a(p)\n}\nfn a(mut p: P) {}", "4:4: 変数 p は変更できません"},
 		{"自分を含む型", "struct P { x: [P; ..3] }\nfn main() {}", "自分自身を含んでいます"},
-		{"while の外の break", `fn main() { break }`, "while の中だけ"},
+		{"for の外の break", `fn main() { break }`, "for の中だけ"},
 		{"api のない fail", `fn main() { fail X }`, "fail は api のある"},
 		{"api と main", "api /a () {}\nfn main() {}", "2:4: api があるプログラムに main は"},
 		{"同じ api", "api /a () {}\napi /a () {}", "2:1: api /a が 2 回"},
@@ -128,6 +128,21 @@ func TestCompileErrors(t *testing.T) {
 		{"key のない master", "master A { id: i32 }\napi /a () { }", "1:8: master には、行を見分ける key が必要"},
 		{"自分を含む master", "master A { id: i32 key, a: A }\napi /a () { }", "A は自分自身を含んでいます"},
 		{"api のない master", "master A { id: i32 key }\nfn main() { let x = A.all() }", "2:23: master は、api のあるプログラムでだけ"},
+		{"while", "fn main() {\n while true { }\n}", "2:2: while は使えません。for 名前 in"},
+		{"再帰", "fn main() { main() }", "1:13: 関数が自分自身を呼ぶこと (再帰) はできません: main → main"},
+		{"遠回りの再帰", "fn main() { a() }\nfn a() { b() }\nfn b() {\n if c() { }\n}\nfn c() -> bool {\n b()\n return true\n}", "7:2: 関数が自分自身を呼ぶこと (再帰) はできません: b → c → b"},
+		{"api からの再帰", "api /a () { a() }\nfn a() { a() }", "2:10: 関数が自分自身を"},
+		{"in のない for", "fn main() {\n for i 0..3 { }\n}", "2:8: for i の後には in が"},
+		{"数で for", "fn main() {\n for i in 3 { }\n}", "2:11: for で回せるのは、リストか 0..10"},
+		{"文字列で for", "fn main() {\n for i in \"abc\" { }\n}", "2:11: for で回せるのは"},
+		{"for の変数の変更", "fn main() {\n for i in 0..3 { i = 1 }\n}", "2:18: 変数 i は変更できません"},
+		{"for の外の変数", "fn main() {\n for i in 0..3 { }\n print(i)\n}", "3:8: 変数 i はありません"},
+		{"for の同じ名前", "fn main() {\n for i in 0..3 {\n  for i in 0..3 { }\n }\n}", "3:7: 変数 i は既にあります"},
+		{"_ は変数ではない", "fn main() {\n for _ in 0..3 { print(_) }\n}", "変数 _ はありません"},
+		{"回しているリストへの push", frozenA + "for x in b.list { b.list.push(x) }\n}", "for で回している間、そのリストは変更できません"},
+		{"回しているリストの要素", frozenA + "for x in b.list { b.list[0].n = 1 }\n}", "そのリストは変更できません"},
+		{"回しているリストを含むもの", frozenA + "for x in b.list { b = { n: 1, list: [] } }\n}", "そのリストは変更できません"},
+		{"回しているリストを渡す", frozenA + "for x in b.list { clear(b) }\n}\nfn clear(mut b: B) { b.list = [] }", "そのリストは変更できません"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,6 +156,7 @@ func TestCompileErrors(t *testing.T) {
 
 const (
 	timeA   = "api /a (t: Instant, d: GameDay, n: i64) {\n"
+	frozenA = "struct A { n: i64 }\nstruct B { n: i64, list: [A; ..3] }\nfn main() {\nlet mut b: B = { n: 0, list: [] }\n"
 	masterA = "master Item { id: i32 key, name: str }\napi /a () {\n"
 )
 
@@ -220,44 +236,40 @@ func TestRun(t *testing.T) {
 		{"決まった数での割り算", divSrc.String(), divWant.String(), ""},
 		{"入れ子のループ", `fn main() {
 			let mut sum = 0
-			let mut i = 0
-			while i < 100 {
-				let mut j = 0
-				while j < 100 {
+			for i in 0..100 {
+				for j in 0..100 {
 					if i != j && (i + j) % 2 == 0 { sum = sum + i * j }
-					j = j + 1
 				}
-				i = i + 1
 			}
 			print(sum)
 		}`, "11924150\n", ""},
 		{"値の複製", cloneSource, cloneWant, ""},
-		{"再帰", `fn main() { print(fib(20)) }
-			fn fib(n: i64) -> i64 {
-				if n < 2 { return n }
-				return fib(n - 1) + fib(n - 2)
-			}`, "6765\n", ""},
+		{"フィボナッチ", `fn main() {
+			let mut a = 0
+			let mut b = 1
+			for _ in 0..20 {
+				let c = a + b
+				a = b
+				b = c
+			}
+			print(a)
+		}`, "6765\n", ""},
+		{"for", forSource, forWant, ""},
 		{"多い引数と変数", `fn main() { f(1, "二", 3, true, 5, "六", 7) }
 			fn f(a: i64, b: str, c: i64, d: bool, e: i64, g: str, h: i64) {
 				let i = a + c
 				let j = e * h
 				let mut k = b + g
 				k = k + to_str(i)
-				let mut n = 0
-				while n < 3 {
-					print(k + to_str(j + n) + b)
-					n = n + 1
-				}
+				for n in 0..3 { print(k + to_str(j + n) + b) }
 				if d { print(a + b.len + c + e + g.len + h) }
 			}`, "二六435二\n二六436二\n二六437二\n22\n", ""},
 		{"文字列", `fn main() {
 				let a = "zuno"
 				let mut b = ""
-				let mut i = 0
-				while i < a.len {
+				for i in 0..a.len {
 					if a[i] == 'n' { break }
 					b = b + "x"
-					i = i + 1
 				}
 				print(b)
 				print(a == "zuno" && a != "zunx" && a + b == "zunoxx" && a != "zun")
@@ -275,15 +287,10 @@ func TestRun(t *testing.T) {
 				bag.items[1].small = bag.items[1].small + 100
 				bag.tags[0] = bag.tags[1] + "c"
 				bag.tags.push("d")
-				let mut i = 0
-				while i < bag.items.len {
-					let item = bag.items[i]
+				for item in bag.items {
 					print(item.name + to_str(item.id) + "," + to_str(item.small))
-					i = i + 1
 				}
-				i = 0
-				while i < 100 {
-					i = i + 1
+				for i in 1..101 {
 					if i % 2 == 0 { continue }
 					if i > 5 { break }
 					print(i)
@@ -296,15 +303,12 @@ func TestRun(t *testing.T) {
 		{"負の添字", "fn main() {\nlet i = -1\nprint(\"abc\"[i])\n}", "", "3:12: 実行時エラー: 添字が範囲の外"},
 		{"リストの上限", "fn main() {\nlet mut a: [i64; ..1] = [1]\na.push(2)\n}", "", "3:3: 実行時エラー: リストの上限 1 個"},
 		{"i32 のあふれ", "fn main() {\nlet mut a: i32 = 2147483647\na = a + 1\n}", "", "3:7: 実行時エラー: i32 の範囲"},
-		{"深すぎる再帰", "fn main() { main() }", "", "1:4: 実行時エラー: 関数呼び出しが深すぎます"},
-		{"メモリの上限", "fn main() {\nlet mut a = \"0123456789\"\nwhile true { a = a + a }\n}", "", "アリーナのメモリ上限"},
+		{"メモリの上限", "fn main() {\nlet mut a = \"0123456789\"\nfor _ in 0..100 { a = a + a }\n}", "", "アリーナのメモリ上限"},
 		{"シフト", "fn main() {\nlet n = 3\nprint(1 << n | 1 << 62 >> 60)\nprint(-8 >> 1)\nprint(6 & 3 ^ 5)\nprint(1 << (n * 30))\n}", "12\n-4\n7\n", "6:9: 実行時エラー: シフトの幅"},
 		{"2 の累乗で割る", "fn main() {\nlet n = -7\nprint(n / 4)\nprint(n / 1)\nprint((n - 1) / 4)\nprint(-n / 4)\nprint(n / 8)\n}", "-1\n-7\n-2\n1\n0\n", ""},
 		{"else if", `fn main() {
-			let mut i = 0
-			while i < 4 {
+			for i in 0..4 {
 				if i == 0 { print("a") } else if i == 1 { print("b") } else if i == 2 { } else { print("d") }
-				i = i + 1
 			}
 		}`, "a\nb\nd\n", ""},
 		{"足し算のあふれ", "fn main() {\nprint(1)\n" + max + "print(a + 1)\n}", "1\n", "test.zn:4:9: 実行時エラー: 計算結果が i64"},
@@ -410,18 +414,14 @@ func TestRandom(t *testing.T) {
 	needDocker(t)
 	bin := build(t, `
 fn main() {
-  let mut i = 0
-  while i < 60000 {
+  for _ in 0..60000 {
     print(random(6))
     print(random(1000))
-    i = i + 1
   }
-  i = 0
-  while i < 1000 {
+  for _ in 0..1000 {
     print(random(1))
     print(random(9223372036854775807))
     print(new_id())
-    i = i + 1
   }
 }`)
 	var out bytes.Buffer
@@ -465,6 +465,60 @@ fn main() {
 		t.Errorf("%d 行, 18 桁以下が %d", len(lines), small)
 	}
 }
+
+// 終わりの番号は含まない。範囲もリストも、始めたときに 1 回だけ調べる。
+const forSource = `
+struct P { n: i64, name: str }
+struct Bag { total: i64, list: [P; ..4], rows: [[i64; ..3]; ..3] }
+fn main() {
+  for i in 3..3 { print(i) }
+  for i in 3..0 { print(i) }
+  for i in -2..1 { print(i) }
+  for i in 9223372036854775805..9223372036854775807 { print(i) }
+  let mut end = 2
+  for i in next(0)..next(end) { // 9 は、初めに 1 回ずつ
+    end = 100
+    if i == 1 { continue }
+    print(i)
+  }
+  let words: [str; ..3] = ["a", "b", "c"]
+  for s in words {
+    if s == "c" { break }
+    print(s)
+  }
+  let mut bag: Bag = { total: 0, list: [{ n: 1, name: "x" }, { n: 2, name: "y" }], rows: [[1, 2], [], [3]] }
+  let mut last: P = { n: 0, name: "" }
+  for p in bag.list {
+    bag.total = bag.total + p.n // リストの外側の項目は変えてよい
+    last = p
+    last.n = last.n + 10
+    let mut q = p
+    q.n = 0
+  }
+  print(bag.total * 100 + last.n)
+  for p in bag.list { print(p.name + to_str(p.n)) }
+  for i in 0..bag.list.len { bag.list[i].n = i + 7 }
+  for p in bag.list { print(p.n) }
+  for row in bag.rows {
+    for v in row { print(v) }
+  }
+  for _ in bag.rows { print("_") }
+  print(find(bag.list, 8))
+  print(find(bag.list, 9))
+}
+fn next(n: i64) -> i64 {
+  print(9)
+  return n
+}
+fn find(list: [P; ..4], n: i64) -> str {
+  for p in list {
+    if p.n == n { return p.name }
+  }
+  return "なし"
+}
+`
+
+const forWant = "-2\n-1\n0\n9223372036854775805\n9223372036854775806\n9\n9\n0\na\nb\n312\nx1\ny2\n7\n8\n1\n2\n3\n_\n_\n_\ny\nなし\n"
 
 // 別の名前で変更しても、元の値が変わらないことを確かめる。
 const cloneSource = `
@@ -512,13 +566,11 @@ fn main() {
   let two = twice()
   print(two[0].n + two[1].n * 10)
 
-  let mut i = 0
   let mut all: [In; ..3] = []
   let mut w: In = { n: 0, tags: [] }
-  while i < 3 {
+  for i in 0..3 {
     w.n = i
     all.push(w)
-    i = i + 1
   }
   print(all[0].n * 100 + all[1].n * 10 + all[2].n)
   a = b

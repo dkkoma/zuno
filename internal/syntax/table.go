@@ -170,9 +170,16 @@ func EachCall(stmts []Stmt, visit func(*Call)) {
 			expr(s.Cond)
 			EachCall(s.Then, visit)
 			EachCall(s.Else, visit)
+		case *For:
+			if s.From != nil {
+				expr(s.From)
+			}
+			expr(s.X)
+			EachCall(s.Body, visit)
 		case *While:
 			expr(s.Cond)
 			EachCall(s.Body, visit)
+			EachCall(s.Next, visit)
 		case *Return:
 			if s.Value != nil {
 				expr(s.Value)

@@ -26,8 +26,7 @@ const RT_CLEAN_ROWS = 1000  // 1 回に消す行の数
 // CPU のキャッシュは、番地の下 12 桁 (2 進) ごとに置き場所が決まっている。全部の先頭を
 // 4096 の倍数にそろえると、どの先頭も同じ場所を取り合うので、少しずつずらしてある。
 const RT_W_STACK = 8192       // 手前の 4 KiB は RtWorker と届いたトークンなど
-const RT_W_STACK_SIZE = 262144
-const RT_W_STACK_SPARE = 65536 // 深さを調べない関数のために残しておく分
+const RT_W_STACK_SIZE = 262144 // 足りることは、コンパイルのときに確かめる (codegen の enoughStack)
 const RT_W_MARKS = 270336     // RtMark の並び
 const RT_W_ROWS = 294912      // lock で読んだ行の並び
 const RT_W_BODY = 304128      // 届いた本文
@@ -113,7 +112,6 @@ global rt_free_worker: i64 // 空いている作業場所。なければ 0
 global rt_active: i64      // 使っている作業場所の数
 global rt_main_sp: i64     // 元のスタックの退避先。rt_serve が確保する
 global rt_main_arena_base: i64
-global rt_main_stack_limit: i64
 global rt_main_arena_end: i64
 global rt_main_unpacked: i64
 global rt_clock: i64       // 起動からの経過ミリ秒。まだ調べていなければ 0
@@ -148,7 +146,6 @@ fn rt_workers_init(count: i64) {
   rt_line = rt_must(rt_mmap(RT_MAX_FD * 8) - 1, "mmap") + 1
   rt_ready = rt_must(rt_mmap(RT_MAX_FD * 8) - 1, "mmap") + 1
   rt_main_arena_base = rt_arena_base
-  rt_main_stack_limit = rt_stack_limit
   rt_main_arena_end = rt_arena_end
   rt_main_unpacked = rt_unpacked
   let mut i = count
@@ -187,7 +184,6 @@ fn rt_resume(p: i64) {
   rt_w = w
   rt_arena_base = p + RT_W_ARENA
   rt_arena_end = p + RT_WORKER_SIZE
-  rt_stack_limit = p + RT_W_STACK + RT_W_STACK_SPARE
   rt_unpacked = p + RT_W_UNPACKED
   rt_log_end_limit = p + RT_W_LOG + RT_MAX_LOG
   rt_arena = w.arena
@@ -204,7 +200,6 @@ fn rt_resume(p: i64) {
   rt_arena_base = rt_main_arena_base
   rt_arena_end = rt_main_arena_end
   rt_arena = rt_arena_base
-  rt_stack_limit = rt_main_stack_limit
   rt_unpacked = rt_main_unpacked
   rt_catch = 0
   rt_log = log

@@ -9,13 +9,10 @@ api /add (a: i64, b: i64) -> { sum: i64 } {
 api /items (items: [Item; ..32]) -> { items: [Item; ..32], total: i64 } {
   let mut out: [Item; ..32] = []
   let mut total = 0
-  let mut i = 0
-  while i < items.len {
-    let it = items[i]
+  for it in items {
     let count = it.count * 2
     total = total + count
     out.push({ id: it.id, name: it.name, count, rare: it.rare })
-    i = i + 1
   }
   return { items: out, total }
 }

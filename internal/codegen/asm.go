@@ -12,8 +12,6 @@ const startup = `.intel_syntax noprefix
 # OS が最初に実行する場所。
 _start:
   mov [rip + g_rt_start_sp], rsp    # 環境変数は、最初のスタックの上にある
-  lea rax, [rsp - 4194304]          # 関数呼び出しの深さは 4 MiB 分まで
-  mov [rip + g_rt_stack_limit], rax
   lea rax, [rip + rt_arena_memory]
   mov [rip + g_rt_arena_base], rax
   mov [rip + g_rt_arena], rax

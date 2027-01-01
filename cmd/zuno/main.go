@@ -184,5 +184,9 @@ func compileSource(path, src string, sys bool) (*program, error) {
 		return nil, err
 	}
 	// 4. 構文木 -> アセンブリ
-	return &program{codegen.LinuxAMD64(file), server, token, db, master, schema}, nil
+	asm, err := codegen.LinuxAMD64(file)
+	if err != nil {
+		return nil, err
+	}
+	return &program{asm, server, token, db, master, schema}, nil
 }

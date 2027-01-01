@@ -51,10 +51,8 @@ api /locks (a: i64, b: i64) -> { a: i32, b: i32, count: i32 } {
 }
 // 書いた直後に、まとめて読む。
 api /write (id: i64, n: i32) -> { one: Item, all: [Item; ..100], marks: [Mark; ..3] } {
-  let mut i = 0
-  while i < n {
+  for i in 0..n {
     Item.add({ player_id: id, item_id: i / 2, count: 1 })
-    i = i + 1
   }
   let one = Item.get(id, 0) else fail Broken
   let all: [Item; ..100] = Item.list(id)

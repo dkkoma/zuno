@@ -14,18 +14,19 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"strconv"
 	"strings"
 
 	"zuno/internal/syntax"
 )
 
 type gen struct {
-	data       strings.Builder
-	funcs      []compiled
-	labels     int
-	reads      map[string]*regs  // 関数の名前 -> 引数を受け取るレジスタ
-	strs       map[string]string // 文字列 -> データの名前
-	shapes     map[string]string // 構造体やリストの型 -> 形の説明の名前
+	data   strings.Builder
+	funcs  []compiled
+	labels int
+	reads  map[string]*regs  // 関数の名前 -> 引数を受け取るレジスタ
+	strs   map[string]string // 文字列 -> データの名前
+	shapes map[string]string // 構造体やリストの型 -> 形の説明の名前
 
 	// 関数ごとに作り直すもの
 	fnSys     bool
@@ -61,7 +62,7 @@ type branch struct {
 }
 
 // LinuxAMD64 は、検査済みの構文木から Linux x86-64 用のアセンブリを作る。
-func LinuxAMD64(file *syntax.File) string {
+func LinuxAMD64(file *syntax.File) (string, error) {
 	g := &gen{strs: map[string]string{}, shapes: map[string]string{}}
 	l := &lowerer{state: map[*syntax.Func]int{}, size: map[*syntax.Func]int{}}
 	g.reads = map[string]*regs{}
@@ -79,6 +80,9 @@ func LinuxAMD64(file *syntax.File) string {
 	}
 	for _, fn := range file.Funcs {
 		g.fn(fn)
+	}
+	if err := g.enoughStack(file.Funcs); err != nil {
+		return "", err
 	}
 	var bss strings.Builder
 	for _, v := range file.Globals {
@@ -106,7 +110,51 @@ func LinuxAMD64(file *syntax.File) string {
 	return startup + text.String() +
 		"\n.section .rodata\n" + g.data.String() +
 		"\n.section .bss\n.balign 8\n" + bss.String() +
-		"\n.section .note.GNU-stack,\"\",@progbits\n" // スタック上のコード実行を禁止する
+		"\n.section .note.GNU-stack,\"\",@progbits\n", nil // スタック上のコード実行を禁止する
+}
+
+// appStack は、アプリの関数が使ってよいスタックの大きさ。1 つのリクエストの作業場所は
+// 256 KiB (worker.zn の RT_W_STACK_SIZE) で、そのうち 64 KiB をランタイムのために残す。
+const appStack = 190 << 10
+
+// enoughStack は、アプリの関数を一番深く呼んでも、スタックが足りることを確かめる。
+// 再帰がないので、関数の並びは必ず終わり、実行時に深さを調べなくてよい。
+func (g *gen) enoughStack(funcs []*syntax.Func) error {
+	code := map[string][]*ins{}
+	for _, f := range g.funcs {
+		code[f.name] = f.code
+	}
+	app := map[string]bool{}
+	for _, fn := range funcs {
+		app["zn_"+fn.Name] = !fn.Sys
+	}
+	known := map[string]int{}
+	var need func(name string) int
+	need = func(name string) int {
+		if n, ok := known[name]; ok {
+			return n
+		}
+		own, deepest := 8, 0 // 8 は、戻り先の分
+		for _, x := range code[name] {
+			switch {
+			case x.op == "push":
+				own += 8
+			case x.op == "sub" && x.args[0] == "rsp":
+				n, _ := strconv.Atoi(x.args[1])
+				own += n
+			case (x.op == "call" || x.op == "jmp") && app[x.args[0]]:
+				deepest = max(deepest, need(x.args[0]))
+			}
+		}
+		known[name] = own + deepest
+		return own + deepest
+	}
+	for _, fn := range funcs {
+		if n := need("zn_" + fn.Name); !fn.Sys && n > appStack {
+			return syntax.Errorf(fn.Pos, "関数の呼び出しが深すぎます。変数などの置き場所が %d KiB 必要ですが、%d KiB までです", n>>10, appStack>>10)
+		}
+	}
+	return nil
 }
 
 // jumpBack は、ret と同じ所へ、普通のジャンプで戻る。
@@ -295,10 +343,6 @@ func (g *gen) fn(fn *syntax.Func) {
 	if stack > 0 {
 		mark(roleFrame, "sub rsp, %d", stack)
 	}
-	if !fn.Sys {
-		g.op("cmp rsp, [rip + g_rt_stack_limit]")
-		g.op("jb %s", g.trap(fn.Pos, "関数呼び出しが深すぎます"))
-	}
 	for i, reg := range used {
 		mark(roleSave, "mov [rbp - %d], %s", (i+1)*8, reg)
 	}
@@ -366,6 +410,7 @@ func (g *gen) stmt(stmt syntax.Stmt) {
 		g.place(top)
 		g.block(s.Body)
 		g.place(l.start)
+		g.block(s.Next)
 		g.jump(s.Cond, top, true)
 		g.place(l.end)
 		g.loops = g.loops[:len(g.loops)-1]
@@ -777,7 +822,10 @@ func (g *gen) allocList(t *syntax.Type) { g.alloc(8 + int(t.Cap)*t.Elem.Words()*
 // element は、x[i] の場所を rcx に入れる。範囲外なら実行時エラー。
 func (g *gen) element(x *syntax.Index) {
 	isStr := x.X.ExprType() == syntax.Str
-	outside := g.trap(x.Pos, "添字が範囲の外です")
+	outside := ""
+	if !x.Safe {
+		outside = g.trap(x.Pos, "添字が範囲の外です")
+	}
 
 	if n, ok := x.X.(*syntax.Name); ok && n.Local != nil {
 		loc := g.locs[n.Local]
@@ -785,7 +833,7 @@ func (g *gen) element(x *syntax.Index) {
 		g.op("mov rcx, %s", loc[0])
 		if isStr {
 			g.op("cmp rax, %s", loc[1])
-		} else {
+		} else if !x.Safe {
 			g.op("cmp rax, [rcx]")
 		}
 	} else {
@@ -797,10 +845,14 @@ func (g *gen) element(x *syntax.Index) {
 			g.op("cmp rax, rdx")
 		} else {
 			g.op("pop rcx")
-			g.op("cmp rax, [rcx]")
+			if !x.Safe {
+				g.op("cmp rax, [rcx]")
+			}
 		}
 	}
-	g.op("jae %s", outside) // 符号なしの比較なので、負の数も範囲外になる
+	if !x.Safe {
+		g.op("jae %s", outside) // 符号なしの比較なので、負の数も範囲外になる
+	}
 	switch {
 	case isStr:
 		g.op("add rcx, rax")

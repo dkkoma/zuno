@@ -341,7 +341,7 @@ func TestTimeID(t *testing.T) {
 	needDocker(t)
 	s := startServer(t, `api /ids () -> { ids: [i64; ..1000], now: Instant } {
   let mut ids: [i64; ..1000] = []
-  while ids.len < 1000 { ids.push(new_time_id()) }
+  for _ in 0..1000 { ids.push(new_time_id()) }
   return { ids, now: now() }
 }`)
 	last := int64(0)

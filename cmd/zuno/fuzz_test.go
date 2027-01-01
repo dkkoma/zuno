@@ -256,9 +256,7 @@ func (s *scribe) stmts(n int, run bool) {
 			v &= 0xffffff
 			n := s.rng.Int64N(6)
 			s.line("let mut %s = 0", sum)
-			s.line("let mut %s = 0", i)
-			s.line("while %s < %d {", i, n+2)
-			s.line("  %s = %s + 1", i, i)
+			s.line("for %s in 1..%d {", i, n+3)
 			s.line("  if %s == 2 { continue }", i)
 			s.line("  if %s > %d { break }", i, n)
 			s.line("  %s = %s + (%s & 16777215) * %s", sum, sum, text, i)
@@ -268,6 +266,16 @@ func (s *scribe) stmts(n int, run bool) {
 				total -= 2 * v
 			}
 			s.vars = append(s.vars, variable{sum, total, true})
+		case k == 9 && s.deep < 4: // リストを回す
+			s.name++
+			sum := fmt.Sprintf("v%d", s.name)
+			a, x := s.expr(2)
+			b, y := s.expr(2)
+			text, v := s.expr(2)
+			s.line("let %ss: [i64; ..3] = [%s, %s, %s]", sum, a, b, a)
+			s.line("let mut %s = 0", sum)
+			s.line("for %sx in %ss { %s = %s ^ (%sx & %s) }", sum, sum, sum, sum, sum, text)
+			s.vars = append(s.vars, variable{sum, x&v ^ y&v ^ x&v, true})
 		default:
 			text, v := s.expr(3)
 			if run {
@@ -298,11 +306,17 @@ func TestRandomPrograms(t *testing.T) {
 		s.line("fn item(list: [i64; ..3], i: i64) -> i64 { return list[i] }")
 		// 大きくして、埋め込まれないようにする。中身は決して実行されない。
 		const big = "\n if a == 1234567890123 && b == -987654321 && c == 5 {\n  print(a * b + c * 3 - a / 7 + b * 9 + (a ^ b) + (c & a) + (b | c) + a * 5 + b * 6 + c * 7 + a * 8)\n }"
-		s.line("fn far(a: i64, b: i64, c: i64, d: i64, e: i64, n: i64) -> i64 {" + big + "\n if n > 0 { return far(b, c, d, e, a, n - 1) }\n return a ^ (b & c) ^ (d | e)\n}")
+		for i, name := range []string{"far", "far2", "far1", "far0"} { // 引数を 1 つずつずらしながら呼んでいく
+			next := "0"
+			if i < 3 {
+				next = []string{"far2", "far1", "far0"}[i] + "(b, c, d, e, a, n - 1)"
+			}
+			s.line("%s", "fn "+name+"(a: i64, b: i64, c: i64, d: i64, e: i64, n: i64) -> i64 {"+big+"\n if n > 0 { return "+next+" }\n return a ^ (b & c) ^ (d | e)\n}")
+		}
 		s.line("fn maybe(a: i64, c: i64) -> i64? {\n if a < c { return none }\n return a\n}")
 		s.line("fn wide(x: i64) -> i64 { return x }")
 		s.line("struct Box { a: i64, b: i32, c: i64, d: i64? }")
-		s.line("fn open(x: i64, box: Box, y: i64) -> i64 {\n let a = x\n let b = y\n let c = box.a" + big + "\n if box.b == 2000000000 && x > 5 { return open(5, box, y) }\n return x ^ box.a ^ (box.c & y)\n}")
+		s.line("fn open(x: i64, box: Box, y: i64) -> i64 {\n let a = x\n let b = y\n let c = box.a" + big + "\n if box.b == 2000000000 && x > 5 { return far(5, box.c, y, 1, 2, 3) }\n return x ^ box.a ^ (box.c & y)\n}")
 		for f := range 12 { // 変数の数を変え、レジスタに入りきらない場合も試す
 			s.line("fn f%d() {", f)
 			s.stmts(6+f*2, true)
@@ -330,7 +344,7 @@ func TestRandomPrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := exec.Command("docker", "run", "--rm", "--network=none", "-v", dir+":/p", "zuno-tools:1", "sh", "-c",
-		"cd /p; for i in $(seq 0 59); do ./$i > $i.out 2> $i.err; done").CombinedOutput()
+		"cd /p; for i in $(seq 0 59); do ./$i > $i.out 2> $i.err; done; true").CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v %s", err, out)
 	}

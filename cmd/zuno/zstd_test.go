@@ -250,7 +250,11 @@ var toolBinary = sync.OnceValues(func() ([]byte, error) {
 	}
 	defer os.RemoveAll(dir)
 	bin := filepath.Join(dir, "app")
-	if err := toolchain.Link(codegen.LinuxAMD64(file), bin); err != nil {
+	asm, err := codegen.LinuxAMD64(file)
+	if err != nil {
+		return nil, err
+	}
+	if err := toolchain.Link(asm, bin); err != nil {
 		return nil, err
 	}
 	return os.ReadFile(bin)

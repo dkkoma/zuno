@@ -361,7 +361,7 @@ func (g *godot) fails(api *syntax.API) []string {
 			case *syntax.If:
 				fails(s.Then)
 				fails(s.Else)
-			case *syntax.While:
+			case *syntax.For:
 				fails(s.Body)
 			}
 		}

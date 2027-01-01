@@ -28,11 +28,7 @@ api /echo (s: str) -> { s: str, n: i32 } {
 }
 api /items/reverse (items: [Item; ..3], tags: [str; ..2]) -> { items: [Item; ..3], tags: [str; ..2] } {
   let mut out: [Item; ..3] = []
-  let mut i = items.len
-  while i > 0 {
-    i = i - 1
-    out.push(items[i])
-  }
+  for i in 0..items.len { out.push(items[items.len - 1 - i]) }
   return { items: out, tags }
 }
 api /buy (gems: i32, cost: i32) -> { gems: i32 } {
@@ -45,12 +41,42 @@ fn spend(gems: i32, cost: i32) -> i32 {
 }
 api /big (n: i32) -> { s: str } {
   let mut s = "x"
-  while s.len < n { s = s + s }
+  for _ in 0..30 {
+    if s.len < n { s = s + s }
+  }
   return { s }
 }
-api /deep () { deep() }
-fn deep() { deep() }
 `
+
+// 再帰がないので、関数をどこまで深く呼ぶかは、コンパイルのときに分かる。足りなければ断る。
+func TestStack(t *testing.T) {
+	t.Parallel()
+	source := func(depth int) string {
+		var out strings.Builder
+		out.WriteString("api /a (x: i64) -> { x: i64 } { return { x: f0(x) } }\n")
+		for i := range depth {
+			fmt.Fprintf(&out, "fn f%d(x: i64) -> i64 {\n", i)
+			sum := "x"
+			for v := range 60 { // 最後まで使うので、レジスタに入りきらない
+				fmt.Fprintf(&out, "  let v%d = x ^ %d\n", v, v)
+				sum += fmt.Sprintf(" ^ v%d", v)
+			}
+			if i+1 < depth {
+				sum += fmt.Sprintf(" ^ f%d(x)", i+1)
+			}
+			fmt.Fprintf(&out, "  return %s\n}\n", sum)
+		}
+		return out.String()
+	}
+	if _, err := compileSource("a.zn", source(1000), false); err == nil || !strings.Contains(err.Error(), "a.zn:2:4: 関数の呼び出しが深すぎます") {
+		t.Errorf("深い: %v", err)
+	}
+	needDocker(t)
+	s := startServer(t, source(350)) // 上限に近い深さでも、正しく動く
+	if status, out := s.post(t, "/a", `{"x":5}`); status != 200 {
+		t.Errorf("上限に近い: %d %s", status, out)
+	}
+}
 
 type server struct {
 	addr, container string
@@ -204,7 +230,6 @@ func TestServer(t *testing.T) {
 		{"大きなレスポンス", "/big", `{"n":131072}`, 200, `{"s":"` + strings.Repeat("x", 131072) + `"}`},
 		{"大きすぎるレスポンス", "/big", `{"n":262144}`, 500, `{"error":"Internal"}`},
 		{"メモリの上限", "/big", `{"n":100000000}`, 500, `{"error":"Internal"}`},
-		{"深すぎる再帰", "/deep", ``, 500, `{"error":"Internal"}`},
 		{"エラーの後も動く", "/add", `{"a":1,"b":2}`, 200, `{"sum":"3"}`},
 		{"? 以降は無視", "/add?x=1", `{"a":1,"b":2}`, 200, `{"sum":"3"}`},
 		{"ない API", "/nope", `{}`, 404, `{"error":"NotFound"}`},

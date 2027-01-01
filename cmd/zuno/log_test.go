@@ -28,7 +28,9 @@ fn tick(on: bool) { if on { log Tick {} } }
 api /pad (n: i64, size: i32) -> { n: i64 } {
   print("調査用")
   let mut pad = "x"
-  while pad.len < size { pad = pad + pad }
+  for _ in 0..24 {
+    if pad.len < size { pad = pad + pad }
+  }
   log Drawn { n, items: [], pad }
   return { n }
 }

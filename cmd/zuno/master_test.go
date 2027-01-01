@@ -33,10 +33,8 @@ api /item (id: i32) -> { item: Item } {
 api /items (from: i32) -> { count: i32, items: [Item; ..4096] } {
   let all = Item.all()
   let mut items: [Item; ..4096] = []
-  let mut i = from
-  while i < all.len && i < from + 4096 {
-    items.push(all[i])
-    i = i + 1
+  for i in from..from + 4096 {
+    if i < all.len { items.push(all[i]) }
   }
   return { count: all.len, items }
 }
@@ -275,11 +273,9 @@ api /ping () { }
 api /all () -> { first: str, same: bool, version: str } {
   let items = Item.all()
   let mut same = items.len > 0
-  let mut i = 0
-  while i < items.len {
-    let item = Item.get(items[i].id) else fail Broken
+  for one in items {
+    let item = Item.get(one.id) else fail Broken
     same = same && item.name == items[0].name
-    i = i + 1
   }
   return { first: items[0].name, same, version: master_version() }
 }

@@ -85,6 +85,7 @@ func walk(stmts []syntax.Stmt, visit func(syntax.Expr)) {
 		case *syntax.While:
 			walkExpr(s.Cond, visit)
 			walk(s.Body, visit)
+			walk(s.Next, visit)
 		case *syntax.Return:
 			if s.Value != nil {
 				walkExpr(s.Value, visit)
@@ -165,7 +166,7 @@ func (c *copier) stmts(list []syntax.Stmt) []syntax.Stmt {
 		case *syntax.If:
 			stmt = &syntax.If{Pos: s.Pos, Cond: c.expr(s.Cond), Then: c.stmts(s.Then), Else: c.stmts(s.Else)}
 		case *syntax.While:
-			stmt = &syntax.While{Pos: s.Pos, Cond: c.expr(s.Cond), Body: c.stmts(s.Body)}
+			stmt = &syntax.While{Pos: s.Pos, Cond: c.expr(s.Cond), Body: c.stmts(s.Body), Next: c.stmts(s.Next)}
 		case *syntax.Return:
 			r := &syntax.Return{Pos: s.Pos}
 			if s.Value != nil {
@@ -203,7 +204,7 @@ func (c *copier) expr(x syntax.Expr) syntax.Expr {
 	case *syntax.Select:
 		return &syntax.Select{Typed: x.Typed, X: c.expr(x.X), Name: x.Name, Field: x.Field}
 	case *syntax.Index:
-		return &syntax.Index{Typed: x.Typed, X: c.expr(x.X), I: c.expr(x.I)}
+		return &syntax.Index{Typed: x.Typed, X: c.expr(x.X), I: c.expr(x.I), Safe: x.Safe}
 	case *syntax.Record:
 		return &syntax.Record{Typed: x.Typed, Names: x.Names, Values: c.exprs(x.Values)}
 	case *syntax.ListLit:
@@ -416,6 +417,7 @@ func (t *timeline) stmts(list []syntax.Stmt) {
 			t.loops++
 			t.expr(s.Cond) // 条件は、入る前と、1 周の最後の 2 か所に置かれる
 			t.stmts(s.Body)
+			t.stmts(s.Next)
 			t.expr(s.Cond)
 			t.loops--
 			t.now++

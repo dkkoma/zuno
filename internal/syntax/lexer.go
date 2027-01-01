@@ -41,7 +41,7 @@ const (
 
 // キーワードと記号は、つづりをそのまま種類として使う。
 var keywords = map[string]bool{
-	"fn": true, "let": true, "mut": true, "if": true, "else": true, "while": true,
+	"fn": true, "let": true, "mut": true, "if": true, "else": true, "while": true, "for": true,
 	"true": true, "false": true, "return": true, "break": true, "continue": true,
 	"struct": true, "const": true, "global": true, "api": true, "fail": true, "require": true,
 }

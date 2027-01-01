@@ -92,12 +92,9 @@ api /bonus () -> { day: GameDay, gems: i32, next: Instant } auth player_id idemp
 
 // 今開いているガチャの一覧。
 api /banners () -> { banners: [Banner; ..20] } {
-  let all = Banner.all()
   let mut banners: [Banner; ..20] = []
-  let mut i = 0
-  while i < all.len {
-    if is_open(all[i]) { banners.push(all[i]) }
-    i = i + 1
+  for banner in Banner.all() {
+    if is_open(banner) { banners.push(banner) }
   }
   return { banners }
 }
@@ -117,7 +114,7 @@ api /gacha/draw (banner_id: i32, count: i32) -> { items: [Item; ..10], gems: i32
   player.gems = player.gems - count * banner.cost
 
   let mut items: [Item; ..10] = []
-  while items.len < count {
+  for _ in 0..count {
     let item = Item.get(pick(banner.prizes)) else fail UnknownItem
     PlayerItem.add({ player_id, item_id: item.id, count: 1 })
     items.push(item)
@@ -129,16 +126,11 @@ api /gacha/draw (banner_id: i32, count: i32) -> { items: [Item; ..10], gems: i32
 // 重みに比例した確率で 1 つ選ぶ。重みが 3 と 97 なら、3% と 97% になる。
 fn pick(prizes: [Prize; ..50]) -> i32 {
   let mut total = 0
-  let mut i = 0
-  while i < prizes.len {
-    total = total + prizes[i].weight
-    i = i + 1
-  }
+  for prize in prizes { total = total + prize.weight }
   let mut roll = random(total)
-  i = 0
-  while roll >= prizes[i].weight {
-    roll = roll - prizes[i].weight
-    i = i + 1
+  for prize in prizes {
+    if roll < prize.weight { return prize.item_id }
+    roll = roll - prize.weight
   }
-  return prizes[i].item_id
+  fail NoPrize // 重みの合計より小さい数なので、ここには来ない
 }

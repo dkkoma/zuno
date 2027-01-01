@@ -399,7 +399,12 @@ func (p *parser) stmt() (Stmt, error) {
 	case "fail":
 		name, err := p.expect(tokIdent)
 		return &Fail{Pos: tok.pos, Name: name.text}, err
+	case "for":
+		return p.forStmt(tok.pos)
 	case "while":
+		if !p.sys {
+			return nil, Errorf(tok.pos, "while は使えません。for 名前 in リスト か、for 番号 in 0..回数 と書きます")
+		}
 		cond, err := p.expr()
 		if err != nil {
 			return nil, err
@@ -431,6 +436,30 @@ func (p *parser) stmt() (Stmt, error) {
 		}, err
 	}
 	return nil, Errorf(tok.pos, "文が必要ですが、%s があります", tok.kind)
+}
+
+// forStmt は for の後の「名前 in リスト { }」か「名前 in 0..10 { }」を読む。
+func (p *parser) forStmt(pos Pos) (Stmt, error) {
+	name, err := p.expect(tokIdent)
+	if err != nil {
+		return nil, err
+	}
+	if in := p.cur(); in.kind != tokIdent || in.text != "in" {
+		return nil, Errorf(in.pos, "for %s の後には in が必要です", name.text)
+	}
+	p.i++
+	s := &For{Pos: name.pos, Name: name.text}
+	if s.X, err = p.expr(); err != nil {
+		return nil, err
+	}
+	if p.accept("..") {
+		s.From = s.X
+		if s.X, err = p.expr(); err != nil {
+			return nil, err
+		}
+	}
+	s.Body, err = p.block()
+	return s, err
 }
 
 // logStmt は log Name { ... } を読む。イベントを 1 つ書く関数の呼び出しとして持つ。

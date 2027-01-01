@@ -84,6 +84,7 @@ type checker struct {
 	fn     *syntax.Func
 	scopes []map[string]*syntax.Local // 内側の { } ほど後ろ
 	loops  int                        // 今いるループの深さ
+	frozen []path                     // 今 for で回しているリスト。中では変更できない
 
 	values
 }
@@ -105,6 +106,9 @@ func File(file *syntax.File) error {
 		if err := c.funcBody(fn); err != nil {
 			return err
 		}
+	}
+	if err := c.noRecursion(); err != nil {
+		return err
 	}
 	c.dropClones()
 	for _, fn := range file.Funcs {
@@ -256,7 +260,7 @@ func (c *checker) funcBody(fn *syntax.Func) error {
 		params[p.Name] = p
 	}
 	c.scopes = []map[string]*syntax.Local{params}
-	if err := c.block(fn.Body); err != nil {
+	if err := c.block(&fn.Body); err != nil {
 		return err
 	}
 	if fn.ResultType != syntax.Void && !terminates(fn.Body) {
@@ -304,13 +308,24 @@ func hasBreak(stmts []syntax.Stmt) bool {
 }
 
 // block は { } の中を検査する。中で作った変数は、抜けると見えなくなる。
-func (c *checker) block(stmts []syntax.Stmt) error {
+func (c *checker) block(stmts *[]syntax.Stmt) error {
 	c.scopes = append(c.scopes, map[string]*syntax.Local{})
-	for _, stmt := range stmts {
+	var out []syntax.Stmt
+	for _, stmt := range *stmts {
+		if loop, ok := stmt.(*syntax.For); ok {
+			list, err := c.forLoop(loop)
+			if err != nil {
+				return err
+			}
+			out = append(out, list...)
+			continue
+		}
 		if err := c.stmt(stmt); err != nil {
 			return err
 		}
+		out = append(out, stmt)
 	}
+	*stmts = out
 	c.scopes = c.scopes[:len(c.scopes)-1]
 	return nil
 }
@@ -379,10 +394,10 @@ func (c *checker) stmt(stmt syntax.Stmt) error {
 		if err := c.want(&s.Cond, syntax.Bool); err != nil {
 			return err
 		}
-		if err := c.block(s.Then); err != nil {
+		if err := c.block(&s.Then); err != nil {
 			return err
 		}
-		return c.block(s.Else)
+		return c.block(&s.Else)
 
 	case *syntax.While:
 		c.loops++
@@ -390,11 +405,11 @@ func (c *checker) stmt(stmt syntax.Stmt) error {
 		if err := c.want(&s.Cond, syntax.Bool); err != nil {
 			return err
 		}
-		return c.block(s.Body)
+		return c.block(&s.Body)
 
 	case *syntax.Break, *syntax.Continue:
 		if c.loops == 0 {
-			return syntax.Errorf(stmt.Position(), "break と continue は while の中だけで使えます")
+			return syntax.Errorf(stmt.Position(), "break と continue は for の中だけで使えます")
 		}
 		return nil
 
@@ -429,6 +444,9 @@ func (c *checker) stmt(stmt syntax.Stmt) error {
 
 // mutable は、変更してよいものかを確かめる。a.b[i] なら a を調べる。
 func (c *checker) mutable(target syntax.Expr) error {
+	if err := c.notFrozen(target); err != nil {
+		return err
+	}
 	for x := target; ; {
 		switch t := x.(type) {
 		case *syntax.Record, *syntax.ListLit, *syntax.Call:
