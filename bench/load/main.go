@@ -75,7 +75,7 @@ func check(err error) {
 
 type result struct {
 	rps, user, sys, p50, p99, p999 float64
-	pmu                            pmu.Values // 1 リクエストあたり。読めないマシンでは 0
+	pmu                            pmu.Values // 1 リクエストあたり。読めないものは -1
 }
 
 func main() {
@@ -144,8 +144,8 @@ func main() {
 			for i := range v {
 				v[i] = m(func(r result) float64 { return r.pmu[i] })
 			}
-			if v[0] > 0 {
-				fmt.Printf("  %s\n", v.Line())
+			if line := v.Line(); line != "" {
+				fmt.Println("  " + line)
 			}
 		}
 	}
@@ -212,10 +212,7 @@ func run(pid int, w workload) result {
 	slices.Sort(all)
 	n := float64(len(all))
 	at := func(q float64) float64 { return all[int(q*n)] }
-	for i := range inside {
-		inside[i] /= n
-	}
-	return result{n / elapsed, (u1 - u0) / n * 1e6, (s1 - s0) / n * 1e6, at(0.5), at(0.99), at(0.999), inside}
+	return result{n / elapsed, (u1 - u0) / n * 1e6, (s1 - s0) / n * 1e6, at(0.5), at(0.99), at(0.999), inside.Per(n)}
 }
 
 // withIdle は、1 回ずつリクエストを送った後で待っている接続を増やし、メモリを測る。

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"zuno/bench/goapi"
+	"zuno/bench/pmu"
 )
 
 var (
@@ -49,7 +50,10 @@ var bodies = map[string][2]string{
 	"home":   {"/home", `{}`},
 }
 
-type result struct{ rps, user, sys, mysql, p50, p99 float64 }
+type result struct {
+	rps, user, sys, mysql, p50, p99 float64
+	pmu                             pmu.Values // 1 リクエストあたり。読めないものは -1
+}
 
 func main() {
 	flag.Parse()
@@ -133,6 +137,13 @@ func main() {
 			fmt.Printf("%-14s %8.0f %12.2f %12.2f %12.1f %8.0f %8.0f %7d KiB\n", label, m(func(r result) float64 { return r.rps }),
 				m(func(r result) float64 { return r.user }), m(func(r result) float64 { return r.sys }), m(func(r result) float64 { return r.mysql }),
 				m(func(r result) float64 { return r.p50 }), m(func(r result) float64 { return r.p99 }), memory[server])
+			var v pmu.Values
+			for i := range v {
+				v[i] = m(func(r result) float64 { return r.pmu[i] })
+			}
+			if line := v.Line(); line != "" {
+				fmt.Println("  " + line)
+			}
 		}
 	}
 }
@@ -150,6 +161,8 @@ func run(pid, mysqld int, name string, key []byte, seconds float64) result {
 		check(err)
 		open[i] = c
 	}
+	counters, _ := pmu.Open(pid)
+	defer counters.Close()
 	u0, s0 := cpu(pid)
 	m0, n0 := cpu(mysqld)
 	begin := time.Now()
@@ -195,12 +208,13 @@ func run(pid, mysqld int, name string, key []byte, seconds float64) result {
 	wg.Wait()
 	elapsed := time.Since(begin).Seconds()
 	u1, s1 := cpu(pid)
+	inside := counters.Read()
 	m1, n1 := cpu(mysqld)
 	all := slices.Concat(lat...)
 	slices.Sort(all)
 	n := float64(len(all))
 	at := func(q float64) float64 { return all[int(q*n)] }
-	return result{n / elapsed, (u1 - u0) / n * 1e6, (s1 - s0) / n * 1e6, (m1 - m0 + n1 - n0) / n * 1e6, at(0.5), at(0.99)}
+	return result{n / elapsed, (u1 - u0) / n * 1e6, (s1 - s0) / n * 1e6, (m1 - m0 + n1 - n0) / n * 1e6, at(0.5), at(0.99), inside.Per(n)}
 }
 
 func findMySQL() int {

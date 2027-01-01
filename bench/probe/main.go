@@ -76,11 +76,7 @@ func main() {
 		fmt.Println("CPU 内部の数字: 読めない:", err)
 		return
 	}
-	before := c.Read()
+	defer c.Close()
 	sink += multiply(n)
-	after := c.Read()
-	for i := range after {
-		after[i] = (after[i] - before[i]) / n
-	}
-	fmt.Println("CPU 内部の数字: 読める。掛け算 1 回あたり", after.Line())
+	fmt.Println("CPU 内部の数字: 読める。掛け算 1 回あたり", c.Read().Per(n).Line())
 }
