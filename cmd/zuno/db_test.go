@@ -416,8 +416,11 @@ func (db *database) inside(t *testing.T, env []string, command ...string) string
 	id := strings.TrimSpace(string(out))
 	t.Cleanup(func() {
 		if t.Failed() {
-			out, _ := exec.Command("docker", "logs", "--tail", "15", id).CombinedOutput()
-			t.Logf("%v:\n%.3000s", command, out)
+			var out, errs bytes.Buffer
+			cmd := exec.Command("docker", "logs", id)
+			cmd.Stdout, cmd.Stderr = &out, &errs // エラーの説明が、大量のログに埋もれないように分ける
+			cmd.Run()
+			t.Logf("%v:\n%s\nエラー出力:\n%s", command, tailOf(out.String(), 3000), tailOf(errs.String(), 3000))
 		}
 		exec.Command("docker", "rm", "-f", id).Run()
 	})
@@ -425,6 +428,8 @@ func (db *database) inside(t *testing.T, env []string, command ...string) string
 }
 
 // waitExit は、コンテナが終わるのを待ち、成功したことを確かめて、出力を返す。
+func tailOf(s string, n int) string { return s[max(0, len(s)-n):] }
+
 func waitExit(t *testing.T, id string) string {
 	t.Helper()
 	code, err := exec.Command("docker", "wait", id).Output()
@@ -516,6 +521,37 @@ func TestExactlyOnce(t *testing.T) {
 			t.Errorf("切断が %d 回だけです", kills)
 		}
 		db.verify(t, 50, logs(app))
+	})
+
+	// MySQL は、切った接続あての返事を、次につないだ別の接続に書くことがある (rt_db_answer)。
+	// 他の人の返事を信じていれば、ジェムの数が合わなくなるか、500 になる。
+	t.Run("絶え間なく切る", func(t *testing.T) {
+		t.Parallel()
+		db := newDatabase(t, dbSource)
+		db.seed(t, 3*100)
+		app := db.inside(t, db.env("PORT=9010", "MYSQL_HOST=/var/run/mysqld/mysqld.sock", "MYSQL_CONNECTIONS=8"), "/w/app")
+		client := load(t, db, "9010", 100, 2)
+		db.sql(t, `DELIMITER //
+			CREATE PROCEDURE cut(n INT) BEGIN
+				DECLARE x BIGINT;
+				DECLARE CONTINUE HANDLER FOR 1094 BEGIN END; -- 先に切れていた
+				WHILE n > 0 DO
+					SET x = (SELECT id FROM information_schema.processlist WHERE db = '`+db.name+`' AND user = 'zuno' ORDER BY RAND() LIMIT 1);
+					IF x IS NOT NULL THEN KILL x; END IF;
+					DO SLEEP(0.001);
+					SET n = n - 1;
+				END WHILE;
+			END//
+			DELIMITER ;`)
+		rounds := 0
+		for running(client) {
+			db.sql(t, "CALL cut(200)")
+			rounds++
+		}
+		out := waitExit(t, client)
+		all, _ := exec.Command("docker", "logs", app).CombinedOutput()
+		t.Logf("最大 %d 回切断。別の接続の返事: %d 回\n%s", rounds*200, strings.Count(string(all), "合わない返事"), out)
+		db.verify(t, 100, logs(app))
 	})
 
 	t.Run("COMMIT の前後で切る", func(t *testing.T) {

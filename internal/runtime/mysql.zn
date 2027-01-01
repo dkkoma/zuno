@@ -207,6 +207,11 @@ fn rt_db_write(start: i64, size: i64) {
 
 // パケットを 1 つ読み、中身の場所を返す。長さは rt_packet_len に入る。
 // 場所は、次のパケットを読むまで有効。
+//
+// パケットには続き番号が付いている。w.seq は、次に届くはずの番号。
+// MySQL は、KILL で切られた接続あての返事を、直後につないだ別の接続に書いてしまうことがある。
+// 切る側が通信口を閉じ、その番号を新しい接続が使い始めてから、切られた側が書くため (8.4 で確認)。
+// 他の人の返事を信じないように、番号が続いていなければ接続を捨てる。
 fn rt_db_packet() -> i64 {
   let mut w = rt_w
   let base = rt_w_address() + RT_W_RX
@@ -222,7 +227,8 @@ fn rt_db_packet() -> i64 {
       }
       if have >= need {
         let p = w.rx_pos + 4
-        w.seq = load8(p - 1)
+        if load8(p - 1) != w.seq { rt_db_mixed() }
+        w.seq = wrap_add(w.seq, 1) & 255
         w.rx_pos = p + need - 4
         rt_packet_len = need - 4
         return p
@@ -247,6 +253,11 @@ fn rt_db_packet() -> i64 {
   }
 }
 
+fn rt_db_mixed() {
+  rt_write(2, "MySQL から、頼んだ SQL に合わない返事が届きました。つなぎ直します\n")
+  rt_db_lost()
+}
+
 // ---- 接続 ----
 
 fn rt_db_connect() {
@@ -259,6 +270,7 @@ fn rt_db_connect() {
   w.pending = true
   w.rx_pos = 0
   w.rx_end = 0
+  w.seq = 0
   if fd >= RT_MAX_FD { rt_db_down("接続が多すぎます") }
   let mut c = rt_conn(fd)
   c.db = rt_w_address()
@@ -292,9 +304,10 @@ fn rt_db_connect() {
 
 // 手で組み立てたパケットを送る。中身は SQL の場所の 4 バイト目から rt_out まで。
 fn rt_db_send_packet() {
-  let w = rt_w
+  let mut w = rt_w
   let base = rt_w_address() + RT_W_SQL
-  store32(base, rt_out - base - 4 | ((w.seq + 1) & 255) << 24)
+  store32(base, rt_out - base - 4 | w.seq << 24)
+  w.seq = (w.seq + 1) & 255
   rt_db_write(base, rt_out - base)
 }
 
@@ -550,6 +563,8 @@ fn rt_sql_hex(p: i64, size: i64) {
 fn rt_db_send() {
   rt_sql_close()
   let mut w = rt_w
+  if w.rx_pos != w.rx_end { rt_db_mixed() } // 前の返事は読み終えているので、何も残っていないはず
+  w.seq = 1 // こちらが送るのが 0 番
   let base = rt_w_address() + RT_W_SQL
   store32(base, rt_out - base - 4)
   store8(base + 4, 3) // COM_QUERY
@@ -586,9 +601,11 @@ fn rt_db_result() -> bool {
   return false
 }
 
+// 番号は 1 つずつ調べなくても、次のパケットで、まとめて確かめられる。
 fn rt_db_skip(count: i64) {
   let mut w = rt_w
   let mut k = count
+  w.seq = (w.seq + count) & 255
   while k > 0 {
     let have = w.rx_end - w.rx_pos
     if have >= 4 {
@@ -599,8 +616,10 @@ fn rt_db_skip(count: i64) {
         continue
       }
     }
+    w.seq = (w.seq - k) & 255
     rt_db_packet() // まだ届いていない
     k = k - 1
+    w.seq = (w.seq + k) & 255
   }
 }
 
@@ -608,13 +627,13 @@ fn rt_db_skip(count: i64) {
 fn rt_db_run() {
   if rt_w.marks == 0 { return }
   rt_db_send()
-  if rt_db_result() { panic("MySQL が思わぬ行を返しました") }
+  if rt_db_result() { rt_db_mixed() }
 }
 
 // SELECT の結果を読む準備をする。まとめて送った分が残っていれば、その続き。なければ送る。
 fn rt_db_query() {
   if rt_w.unread == 0 { rt_db_send() }
-  if !rt_db_result() { panic("MySQL が行を返しませんでした") }
+  if !rt_db_result() { rt_db_mixed() }
 }
 
 // 必要な行がなかった。まとめて送った残りの結果を読み捨てて、接続を使い続けられるようにする。
