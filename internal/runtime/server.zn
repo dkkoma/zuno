@@ -530,6 +530,10 @@ fn rt_process(fd: i64, buf: i64, size: i64) {
   }
 
   if blocked {
+    if c.in_buf != 0 {
+      rt_park(c.in_buf, c.in_len, buf + off)
+      if c.in_len > 3900 { c.in_big = true } // 書き足した分が、先頭の 4 KiB を超えたかもしれない
+    }
     c.since = rt_ticks()
     rt_line_push(fd)
   } else if started != 0 {
@@ -579,9 +583,80 @@ fn rt_header_is(p: i64, size: i64, name: str) -> bool {
   return true
 }
 
+// 作業場所の空きを待つリクエストの、読み終えたヘッダーの中身。順番が来たときに読み直さないように、
+// 受信バッファの、リクエストのすぐ後ろに書いておく。場所は全て、リクエストの先頭からの距離。
+struct RtParked {
+  route: i64
+  path: i64
+  path_len: i64
+  body: i64
+  length: i64
+  bearer: i64 // なければ -1
+  bearer_len: i64
+  key: i64    // なければ -1
+  key_len: i64
+  closing: bool
+  packed: bool
+  accepts_zstd: bool
+}
+
+fn rt_parked(buf: i64, size: i64) -> RtParked { return at((buf + size + 15) & -8) }
+
+// 今のリクエスト (先頭は start) の中身を、写し先の受信バッファ buf に書いておく。
+fn rt_park(buf: i64, size: i64, start: i64) {
+  let mut k = rt_parked(buf, size)
+  k.route = rt_at_route
+  k.path = str_ptr(rt_at_path) - start
+  k.path_len = rt_at_path.len
+  k.body = rt_at_body - start
+  k.length = rt_at_length
+  k.bearer = -1
+  if rt_bearer != 0 { k.bearer = rt_bearer - start }
+  k.bearer_len = rt_bearer_len
+  k.key = -1
+  if rt_key != 0 { k.key = rt_key - start }
+  k.key_len = rt_key_len
+  k.closing = rt_close
+  k.packed = rt_packed
+  k.accepts_zstd = rt_accepts_zstd
+}
+
+fn rt_unpark(start: i64) -> i64 {
+  let k = rt_parked(start, rt_parked_size)
+  rt_bearer = 0
+  if k.bearer >= 0 { rt_bearer = start + k.bearer }
+  rt_bearer_len = k.bearer_len
+  rt_key = 0
+  if k.key >= 0 { rt_key = start + k.key }
+  rt_key_len = k.key_len
+  if k.closing { rt_close = true }
+  rt_packed = k.packed
+  rt_accepts_zstd = k.accepts_zstd
+  return rt_request_db(k.route, make_str(start + k.path, k.path_len), start + k.body, k.length, k.body + k.length)
+}
+
+// データベースを使うリクエストを、空いている作業場所に割り当てる。なければ列に並ばせる (0 を返す)。
+fn rt_request_db(route: i64, path: str, body: i64, length: i64, used: i64) -> i64 {
+  if rt_turn == 2 || rt_line_count >= RT_MAX_WAITING && rt_turn == 0 {
+    rt_turn = 0
+    rt_error(503, "Busy")
+    return used
+  }
+  rt_started = rt_worker_take(route, path, body, length)
+  if rt_started != 0 { return used }
+  rt_blocked = true
+  rt_at_route = route
+  rt_at_path = path
+  rt_at_body = body
+  rt_at_length = length
+  return 0
+}
+
 // start から end までに届いているデータから、リクエストを 1 つ処理する。
 // 使った長さを返す。まだ全部届いていなければ 0 を返す。
 fn rt_request(start: i64, end: i64) -> i64 {
+  if rt_turn != 0 { return rt_unpark(start) } // 列に並ぶ前に読み終えている
+
   // リクエスト行: POST /path HTTP/1.1
   let mut p = scan_path(start)
   while load8(p) == '?' { p = scan_path(p + 1) }
@@ -690,17 +765,7 @@ fn rt_request(start: i64, end: i64) -> i64 {
     return used
   }
 
-  if rt_route_db(route) {
-    if rt_turn == 2 || rt_line_count >= RT_MAX_WAITING && rt_turn == 0 {
-      rt_turn = 0
-      rt_error(503, "Busy")
-      return used
-    }
-    rt_started = rt_worker_take(route, path, p, length)
-    if rt_started != 0 { return used }
-    rt_blocked = true
-    return 0
-  }
+  if rt_route_db(route) { return rt_request_db(route, path, p, length, used) }
 
   // 本文の直後に終わりの印を置く。次のリクエストの先頭かもしれないので、後で戻す。
   let body_end = p + length

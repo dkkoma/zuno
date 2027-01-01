@@ -132,6 +132,11 @@ global rt_ready_count: i64
 global rt_turn: i64     // 列の先頭を処理している間は 1。断る番なら 2
 global rt_started: i64  // rt_request が準備した作業場所。なければ 0
 global rt_blocked: bool // 空きがなくて、rt_request が進めなかったか
+global rt_at_route: i64 // 進めなかったリクエストの中身。rt_park が受信バッファに書いておく
+global rt_at_path: str
+global rt_at_body: i64
+global rt_at_length: i64
+global rt_parked_size: i64 // rt_park に渡した size
 global rt_key: i64      // 届いた Idempotency-Key の場所。なければ 0
 global rt_key_len: i64
 
@@ -460,6 +465,7 @@ fn rt_continue(fd: i64, turn: i64) {
   }
   rt_attach(fd)
   rt_turn = turn
+  rt_parked_size = c.in_len
   rt_process(fd, c.in_buf, c.in_len)
   rt_turn = 0
 }
