@@ -1,0 +1,163 @@
+// 時刻と分析ログ。
+//
+// ログは 1 行に 1 件の JSON で、標準出力に書く。
+//   {"event":"GachaDrawn","id":"...","time":"2027-01-01T00:00:00.123456Z","player":"123","data":{...}}
+// player は、auth を付けた api だけに入る。
+// id は 1 件ごとに違う 128 ビットの数。同じログが 2 回届いたときに、集計側で除くのに使う。
+
+const RT_SYS_CLOCK_GETTIME = 228
+const RT_SYS_GETRANDOM = 318
+
+global rt_now: i64 // 1970 年からのマイクロ秒。まだ調べていなければ 0
+
+global rt_log_base: i64  // ログのバッファの先頭
+global rt_log: i64       // 次に書く場所
+global rt_log_id: i64    // ID の前半の 16 文字。起動ごとに乱数で決める
+global rt_log_count: i64 // 乱数から始めて、1 件ごとに 1 増やす
+global rt_log_out: i64   // ログを書いている間、レスポンスの場所を覚えておく
+global rt_log_out_end: i64
+
+fn rt_log_init() {
+  let p = alloc(16)
+  if syscall(RT_SYS_GETRANDOM, p, 16, 0, 0, 0, 0) != 16 { rt_must(-5, "getrandom") }
+  rt_log_id = alloc(16)
+  rt_put_hex64(rt_log_id, load64(p))
+  rt_log_count = load64(p + 8)
+  rt_log_base = rt_must(rt_mmap(RT_LOG_SIZE) - 1, "mmap") + 1
+  rt_log = rt_log_base
+}
+
+// ---- 時計 ----
+//
+// 時刻を聞くたびに OS を呼ぶと遅いので、Linux は、時刻を計算する関数をどのプログラムの
+// メモリにも置いてくれる (vDSO)。起動のときに、その関数を名前で探しておく。
+
+global rt_clock_function: i64 // なければ 0。そのときは普通に OS を呼ぶ
+
+fn rt_clock_init() {
+  let mut p = rt_start_sp + 8 * (load64(rt_start_sp) + 2)
+  while load64(p) != 0 { p = p + 8 } // 環境変数の並びの後ろに、OS からの知らせが並ぶ
+  p = p + 8
+  while load64(p) != 0 {
+    if load64(p) == 33 { // AT_SYSINFO_EHDR
+      rt_clock_function = rt_vdso_find(load64(p + 8), "__vdso_clock_gettime")
+    }
+    p = p + 16
+  }
+  if rt_clock_function == 0 { return }
+  // 念のため、OS に聞いた答えと比べる。
+  let ok = call_clock(rt_clock_function, 0, rt_scratch) == 0
+  let seconds = load64(rt_scratch)
+  syscall(RT_SYS_CLOCK_GETTIME, 0, rt_scratch, 0, 0, 0, 0)
+  let difference = load64(rt_scratch) - seconds
+  if !ok || difference < 0 || difference > 1 { rt_clock_function = 0 }
+}
+
+// base にある実行ファイル (ELF) の形のデータから、関数を名前で探す。なければ 0。
+fn rt_vdso_find(base: i64, name: str) -> i64 {
+  let mut shift = 0 // ファイルに書かれた番地と、実際の番地の差
+  let mut dynamic = 0
+  let mut found = false
+  let mut i = 0
+  while i < load16(base + 56) {
+    let header = base + load64(base + 32) + i * load16(base + 54)
+    if load32(header) == 1 && !found { // PT_LOAD
+      shift = base + load64(header + 8) - load64(header + 16)
+      found = true
+    }
+    if load32(header) == 2 { dynamic = base + load64(header + 8) } // PT_DYNAMIC
+    i = i + 1
+  }
+  if dynamic == 0 || !found { return 0 }
+  let mut names = 0
+  let mut symbols = 0
+  let mut hash = 0
+  while load64(dynamic) != 0 {
+    let kind = load64(dynamic)
+    let at = shift + load64(dynamic + 8)
+    if kind == 4 { hash = at }
+    if kind == 5 { names = at }
+    if kind == 6 { symbols = at }
+    dynamic = dynamic + 16
+  }
+  if names == 0 || symbols == 0 || hash == 0 { return 0 }
+  let count = load32(hash + 4)
+  i = 0
+  while i < count {
+    let symbol = symbols + i * 24
+    let text = names + load32(symbol)
+    if load16(symbol + 6) != 0 && load8(text + name.len) == 0 && rt_same_bytes(text, str_ptr(name), name.len) { return shift + load64(symbol + 8) }
+    i = i + 1
+  }
+  return 0
+}
+
+fn rt_same_bytes(p: i64, q: i64, size: i64) -> bool {
+  let mut i = 0
+  while i < size {
+    if load8(p + i) != load8(q + i) { return false }
+    i = i + 1
+  }
+  return true
+}
+
+// kind は 0 なら世界の時刻、1 なら起動からの経過時間。結果は rt_scratch に [秒][ナノ秒] で入る。
+fn rt_ask_clock(kind: i64) {
+  if rt_clock_function == 0 || call_clock(rt_clock_function, kind, rt_scratch) != 0 {
+    syscall(RT_SYS_CLOCK_GETTIME, kind, rt_scratch, 0, 0, 0, 0)
+  }
+}
+
+// 今の時刻。1 回の epoll で届いた分を処理する間は、同じ値を使い回す。
+fn rt_time() -> i64 {
+  if rt_now == 0 {
+    rt_ask_clock(0)
+    rt_now = load64(rt_scratch) * 1000000 + load64(rt_scratch + 8) / 1000 + rt_shift
+  }
+  return rt_now
+}
+
+fn rt_put_2digits(p: i64, n: i64) { store16(p, load16(str_ptr(rt_digits()) + n * 2)) }
+
+// 8 バイトを 16 進の 16 文字にする。
+fn rt_put_hex64(p: i64, v: i64) {
+  store32(p, swap32(shift_right(v, 32))) // 上の桁から並べてから、その場で文字にする
+  store32(p + 4, swap32(v & 0xffffffff))
+  hex(p, p, 8)
+}
+
+// ログを 1 件書き始める。書き先をログのバッファに切り替えるので、
+// 続きはレスポンスと同じ JSON の処理で書ける。
+fn rt_log_begin(head: str) {
+  rt_log_out = rt_out
+  rt_log_out_end = rt_out_end
+  rt_out = rt_log
+  rt_out_end = rt_log_end_limit
+  rt_put(head)
+  rt_room(96)
+  let p = rt_out
+  store64(p, load64(rt_log_id))
+  store64(p + 8, load64(rt_log_id + 8))
+  rt_put_hex64(p + 16, rt_log_count)
+  rt_log_count = wrap_add(rt_log_count, 1)
+  rt_out = p + 32
+  rt_put("\",\"time\":\"")
+  rt_format_time(rt_out, rt_time())
+  rt_out = rt_out + 27
+  if rt_has_player {
+    rt_put("\",\"player\":")
+    rt_put_i64(rt_player)
+    rt_put(",\"data\":")
+  } else {
+    rt_put("\",\"data\":")
+  }
+}
+
+global rt_log_end_limit: i64 // このリクエストが書ける終わり
+
+fn rt_log_end() {
+  rt_put("}\n")
+  rt_log = rt_out
+  rt_out = rt_log_out
+  rt_out_end = rt_log_out_end
+}

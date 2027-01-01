@@ -1,0 +1,339 @@
+// 時刻と日付。
+//
+//   Instant: 世界のどこでも同じ瞬間。1970 年からのミリ秒 (UTC)
+//   GameDay: ゲーム内の日付。1970-01-01 からの日数
+//
+// JSON では、Instant はミリ秒の整数、GameDay は "2027-01-01" にする。読むときは
+// "2027-01-01T04:00:00+09:00" の形も受け付ける。マスターデータを人が書きやすくするため。
+// ログでは、人や集計の道具が読みやすいように、Instant も文字の形で書く。
+
+const RT_DAY_MS = 86400000
+const RT_MIN_DAY = -719162 // 0001-01-01
+const RT_MAX_DAY = 2932896 // 9999-12-31
+const RT_BAD_TIME = -9223372036854775807
+
+global rt_shift: i64 // テスト用に時計をずらす量 (マイクロ秒)
+global rt_zones: i64 // 使うタイムゾーンごとの、時差の表の場所
+
+// 割り算。余りが負にならないように、小さいほうへ丸める。
+fn rt_floor_div(a: i64, b: i64) -> i64 {
+  let q = a / b
+  if a % b < 0 { return q - 1 }
+  return q
+}
+
+// 今の時刻。1 つのリクエストの間は変わらない。
+fn now() -> Instant { return rt_time() / 1000 }
+
+global rt_last_id: i64
+
+// 作った順に大きくなる ID。上の 42 ビットが 2020 年からのミリ秒で、残りの 21 ビットは乱数。
+// 手紙や履歴のように、新しい順に読む行に使う。いつ作ったかが分かってしまうので、
+// プレイヤーの番号のように当てられたくないものには new_id を使う。
+// 同じサーバーの中では必ず増える。別のサーバーが同じミリ秒に作ったものとは、前後することがある。
+fn new_time_id() -> i64 {
+  let at: i64 = now() // ミリ秒。時刻の型のまま引くと、秒の計算になる
+  let mut since = at - 1577836800000
+  if since < 0 { since = 0 } // TEST_NOW で昔にしたとき
+  let mut id = since << 21 | rt_random64() & 0x1fffff
+  if id <= rt_last_id { id = rt_last_id + 1 + (rt_random64() & 0x3ff) }
+  rt_last_id = id
+  return id
+}
+
+// 曜日。日曜が 0、土曜が 6。
+fn weekday(day: GameDay) -> i64 {
+  let n: i64 = rt_day_number(day) + 4 // 1970-01-01 は木曜
+  return n - rt_floor_div(n, 7) * 7
+}
+
+fn rt_day_number(day: GameDay) -> i64 { return day }
+
+// ---- 暦 ----
+
+// 日数から年月日を求め、"2027-01-01" の形で p に 10 バイト書く。
+// 3 月を年の始まりとみなすと、うるう日が年の最後に来て計算が簡単になる。
+// 暦は 400 年 (146097 日) ごとに同じ並びを繰り返す。
+fn rt_put_date(p: i64, day: i64) {
+  if day < RT_MIN_DAY || day > RT_MAX_DAY { panic("日時が 1 年から 9999 年までの範囲を超えました") }
+  let z = day + 719468 // 0000-03-01 からの日数
+  let era = z / 146097
+  let doe = z % 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100) // 3 月 1 日からの日数
+  let mp = (5 * doy + 2) / 153                      // 3 月を 0 とした月
+  let mut year = era * 400 + yoe
+  let mut month = mp + 3
+  if month > 12 {
+    month = month - 12
+    year = year + 1
+  }
+  rt_put_2digits(p, year / 100)
+  rt_put_2digits(p + 2, year % 100)
+  store8(p + 4, '-')
+  rt_put_2digits(p + 5, month)
+  store8(p + 7, '-')
+  rt_put_2digits(p + 8, doy - (153 * mp + 2) / 5 + 1)
+}
+
+fn rt_read_2digits(p: i64) -> i64 {
+  let a = load8(p) - '0'
+  let b = load8(p + 1) - '0'
+  if a < 0 || a > 9 || b < 0 || b > 9 { return -1 }
+  return a * 10 + b
+}
+
+// "2027-01-01" から日数を求める。10 バイト読めることは、呼ぶ側が確かめる。
+fn rt_read_date(p: i64) -> i64 {
+  let century = rt_read_2digits(p)
+  let rest = rt_read_2digits(p + 2)
+  let month = rt_read_2digits(p + 5)
+  let day = rt_read_2digits(p + 8)
+  if century < 0 || rest < 0 || month < 1 || month > 12 || day < 1 || day > 31 { return RT_BAD_TIME }
+  if load8(p + 4) != '-' || load8(p + 7) != '-' { return RT_BAD_TIME }
+  let mut year = century * 100 + rest
+  if year == 0 { return RT_BAD_TIME }
+  let mut mp = month - 3
+  if month < 3 {
+    mp = month + 9
+    year = year - 1
+  }
+  let yoe = year % 400
+  let n = year / 400 * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719468
+  // 2 月 30 日のようなない日付は、書き直すと別の日になる。
+  rt_put_date(rt_scratch + 64, n)
+  if make_str(rt_scratch + 64, 10) != make_str(p, 10) { return RT_BAD_TIME }
+  return n
+}
+
+// "2027-01-01T04:00:00.123+09:00" を読む。秒と小数は省ける。zoned なら時差が必須で、
+// そうでなければ、時差のない UTC とみなす。
+fn rt_read_instant(s: str, zoned: bool) -> i64 {
+  let mut p = str_ptr(s)
+  let end = p + s.len
+  if s.len < 16 { return RT_BAD_TIME }
+  let day = rt_read_date(p)
+  let hour = rt_read_2digits(p + 11)
+  let minute = rt_read_2digits(p + 14)
+  if day == RT_BAD_TIME || load8(p + 10) != 'T' && load8(p + 10) != ' ' || load8(p + 13) != ':' { return RT_BAD_TIME }
+  if hour < 0 || hour > 23 || minute < 0 || minute > 59 { return RT_BAD_TIME }
+  let mut ms = ((day * 24 + hour) * 60 + minute) * 60000
+  p = p + 16
+  if end - p >= 3 && load8(p) == ':' {
+    let second = rt_read_2digits(p + 1)
+    if second < 0 || second > 59 { return RT_BAD_TIME }
+    ms = ms + second * 1000
+    p = p + 3
+    if p < end && load8(p) == '.' {
+      let mut unit = 100
+      p = p + 1
+      if p == end || !rt_is_digit(load8(p)) { return RT_BAD_TIME }
+      while p < end && rt_is_digit(load8(p)) {
+        ms = ms + (load8(p) - '0') * unit
+        unit = unit / 10
+        p = p + 1
+      }
+    }
+  }
+  if !zoned {
+    if p != end { return RT_BAD_TIME }
+    return ms
+  }
+  if end - p == 1 && load8(p) == 'Z' { return ms }
+  if end - p != 6 || load8(p + 3) != ':' { return RT_BAD_TIME }
+  let h = rt_read_2digits(p + 1)
+  let m = rt_read_2digits(p + 4)
+  if h < 0 || h > 23 || m < 0 || m > 59 { return RT_BAD_TIME }
+  if load8(p) == '+' { return ms - (h * 60 + m) * 60000 }
+  if load8(p) == '-' { return ms + (h * 60 + m) * 60000 }
+  return RT_BAD_TIME
+}
+
+// 2027-01-01T00:00:00.123 の形で、p に 23 バイト書く。separator は日付と時刻の間の文字。
+fn rt_put_datetime(p: i64, ms: i64, separator: i64) {
+  let day = rt_floor_div(ms, RT_DAY_MS)
+  let rest = ms - day * RT_DAY_MS
+  let seconds = rest / 1000
+  rt_put_date(p, day)
+  store8(p + 10, separator)
+  rt_put_2digits(p + 11, seconds / 3600)
+  store8(p + 13, ':')
+  rt_put_2digits(p + 14, seconds / 60 % 60)
+  store8(p + 16, ':')
+  rt_put_2digits(p + 17, seconds % 60)
+  let fraction = rest % 1000
+  rt_put_2digits(p + 20, fraction / 10)
+  store8(p + 22, '0' + fraction % 10)
+  store8(p + 19, '.')
+}
+
+// 2027-01-01T00:00:00.123456Z の形で、p に 27 バイト書く。
+fn rt_format_time(p: i64, micros: i64) {
+  rt_put_datetime(p, rt_floor_div(micros, 1000), 'T')
+  let fraction = micros - rt_floor_div(micros, 1000) * 1000
+  store8(p + 23, '0' + fraction / 100)
+  rt_put_2digits(p + 24, fraction % 100)
+  store8(p + 26, 'Z')
+}
+
+// ---- JSON、SQL、表示 ----
+
+fn rt_valid_instant(ms: i64) -> bool { return ms >= RT_MIN_DAY * RT_DAY_MS && ms < (RT_MAX_DAY + 1) * RT_DAY_MS }
+
+fn rt_json_Instant() -> Instant {
+  let quoted = rt_ws() == '"'
+  let mut ms = 0
+  if quoted && load8(rt_js + 1) != '-' && rt_js_end - rt_js > 17 && load8(rt_js + 5) == '-' {
+    ms = rt_read_instant(rt_json_str(), true)
+  } else {
+    ms = rt_json_i64()
+  }
+  if !rt_valid_instant(ms) { throw("BadRequest") }
+  return ms
+}
+
+fn rt_json_GameDay() -> GameDay {
+  let s = rt_json_str()
+  if s.len != 10 { throw("BadRequest") }
+  let day = rt_read_date(str_ptr(s))
+  if day == RT_BAD_TIME { throw("BadRequest") }
+  return day
+}
+
+fn rt_put_Instant(t: Instant) {
+  let ms: i64 = rt_ms(t)
+  if !rt_valid_instant(ms) { panic("日時が 1 年から 9999 年までの範囲を超えました") }
+  if rt_out_end != rt_log_end_limit {
+    rt_put_i32(ms)
+    return
+  }
+  rt_room(26)
+  store8(rt_out, '"')
+  rt_put_datetime(rt_out + 1, ms, 'T')
+  store16(rt_out + 24, 0x225a) // Z"
+  rt_out = rt_out + 26
+}
+
+fn rt_ms(t: Instant) -> i64 { return t }
+
+fn rt_put_GameDay(day: GameDay) { rt_quote_date(day, '"') }
+fn rt_sql_GameDay(day: GameDay) { rt_quote_date(day, '\'') }
+fn rt_quote_date(day: i64, quote: i64) {
+  rt_room(12)
+  store8(rt_out, quote)
+  rt_put_date(rt_out + 1, day)
+  store8(rt_out + 11, quote)
+  rt_out = rt_out + 12
+}
+
+fn rt_sql_Instant(t: Instant) {
+  rt_room(25)
+  store8(rt_out, '\'')
+  rt_put_datetime(rt_out + 1, t, ' ')
+  store8(rt_out + 24, '\'')
+  rt_out = rt_out + 25
+}
+
+fn rt_db_Instant() -> Instant {
+  let ms = rt_read_instant(rt_db_field(), false)
+  if ms == RT_BAD_TIME { panic("MySQL の値が日時ではありません") }
+  return ms
+}
+
+fn rt_db_GameDay() -> GameDay {
+  let s = rt_db_field()
+  if s.len != 10 { panic("MySQL の値が日付ではありません") }
+  let day = rt_read_date(str_ptr(s))
+  if day == RT_BAD_TIME { panic("MySQL の値が日付ではありません") }
+  return day
+}
+
+fn rt_print_Instant(t: Instant) {
+  rt_format_time(rt_scratch + 80, rt_ms(t) * 1000)
+  rt_print_str(make_str(rt_scratch + 80, 27))
+}
+
+fn rt_print_GameDay(day: GameDay) {
+  rt_put_date(rt_scratch + 80, day)
+  rt_print_str(make_str(rt_scratch + 80, 10))
+}
+
+// ---- タイムゾーン ----
+//
+// 時差の表は、[切り替わる時刻][そこからの時差] の並び。コンパイラが、使う分だけを入れる。
+
+fn rt_time_init() {
+  let count = rt_zone_count()
+  rt_zones = alloc(count * 8 + 8)
+  let mut i = 0
+  while i < count {
+    // "開始,時差;開始,時差;..." を読む。
+    let text = rt_zone_text(i)
+    let table = alloc(8 + text.len * 8)
+    store64(rt_zones + i * 8, table)
+    let mut n = 0
+    let mut value = 0
+    let mut negative = false
+    let mut k = 0
+    while k < text.len {
+      let c = text[k]
+      if c == '-' {
+        negative = true
+      } else if rt_is_digit(c) {
+        value = value * 10 + c - '0'
+      } else {
+        if negative { value = -value }
+        n = n + 1
+        store64(table + n * 8, value)
+        value = 0
+        negative = false
+      }
+      k = k + 1
+    }
+    store64(table, n / 2)
+    i = i + 1
+  }
+  let fake = rt_env("TEST_NOW")
+  if fake.len > 0 {
+    let ms = rt_read_instant(fake, true)
+    if ms == RT_BAD_TIME { rt_must(-22, "TEST_NOW は 2027-01-01T04:00:00+09:00 の形で書きます") }
+    rt_shift = ms * 1000 - rt_time()
+    rt_now = 0
+    rt_write(2, "注意: TEST_NOW があるので、時計をずらして動きます。本番では使わないでください\n")
+  }
+}
+
+// 時刻 ms が入る、表の行の場所。
+fn rt_zone_row(zone: i64, ms: i64) -> i64 {
+  let table = load64(rt_zones + zone * 8)
+  let mut low = 0
+  let mut high = load64(table)
+  while high - low > 1 {
+    let middle = (low + high) / 2
+    if load64(table + 8 + middle * 16) <= ms { low = middle } else { high = middle }
+  }
+  return table + 8 + low * 16
+}
+
+fn rt_offset(zone: i64, ms: i64) -> i64 { return load64(rt_zone_row(zone, ms) + 8) }
+
+// day の、0 時から reset ミリ秒後の時計を指す瞬間。
+// 夏時間の始まりで、その時刻が飛ばされる日は、飛んだ瞬間にする。
+// 夏時間の終わりで、その時刻が 2 回ある日は、1 回目にする。
+fn rt_zone_start(zone: i64, day: i64, reset: i64) -> i64 {
+  let clock = day * RT_DAY_MS + reset
+  let before = rt_offset(zone, clock - RT_DAY_MS)
+  let first = clock - before
+  if rt_offset(zone, first) == before { return first }
+  let second = clock - rt_offset(zone, clock + RT_DAY_MS)
+  let row = rt_zone_row(zone, first)
+  if second >= load64(row) { return second }
+  return load64(row)
+}
+
+fn rt_zone_day(zone: i64, ms: i64, reset: i64) -> i64 {
+  let day = rt_floor_div(ms + rt_offset(zone, ms) - reset, RT_DAY_MS)
+  if ms >= rt_zone_start(zone, day + 1, reset) { return day + 1 }
+  if ms < rt_zone_start(zone, day, reset) { return day - 1 }
+  return day
+}

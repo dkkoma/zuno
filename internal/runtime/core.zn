@@ -1,0 +1,237 @@
+// zuno のランタイムのうち、どのプログラムにも入る部分。zuno 自身で書いてある。
+// rt_ で始まる名前は、アプリからは見えない。
+
+// アセンブリの _start が値を入れる
+global rt_start_sp: i64
+global rt_stack_limit: i64
+global rt_arena_base: i64 // アリーナの先頭
+global rt_arena: i64      // 次に使う場所
+global rt_arena_end: i64
+
+// 処理の中断 (fail と実行時エラー) に使う
+global rt_catch: i64
+global rt_fail_name: str
+
+const RT_SYS_WRITE = 1
+const RT_SYS_EXIT_GROUP = 231
+const RT_SYS_POLL = 7
+const RT_EINTR = 4
+const RT_EAGAIN = 11
+
+// サーバーでは true。標準出力を分析ログ専用にするため、print は標準エラー出力に書く。
+global rt_print_to_stderr: bool
+
+// 全部書けるまで繰り返す。write は途中までしか書かないことがある。
+// 相手が詰まっていたら、空くまで待つ。書けなくなったら、続けても記録が失われるので終わる。
+fn rt_write(fd: i64, s: str) {
+  let mut p = str_ptr(s)
+  let mut left = s.len
+  while left > 0 {
+    let n = syscall(RT_SYS_WRITE, fd, p, left, 0, 0, 0)
+    if n > 0 {
+      p = p + n
+      left = left - n
+    } else if n == -RT_EAGAIN {
+      syscall(RT_SYS_POLL, 0, 0, 1, 0, 0, 0) // 1 ミリ秒だけ休む
+    } else if n != -RT_EINTR {
+      syscall(RT_SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0)
+    }
+  }
+}
+
+fn rt_print_fd() -> i64 {
+  if rt_print_to_stderr { return 2 }
+  return 1
+}
+
+fn rt_print_str(s: str) {
+  let mark = rt_arena
+  rt_write(rt_print_fd(), s + "\n")
+  rt_arena = mark // 一時的に使った分を返す
+}
+
+fn rt_print_i64(n: i64) {
+  let mark = rt_arena
+  rt_write(rt_print_fd(), to_str(n) + "\n")
+  rt_arena = mark
+}
+
+fn rt_print_bool(b: bool) {
+  if b { rt_write(rt_print_fd(), "true\n") } else { rt_write(rt_print_fd(), "false\n") }
+}
+
+const RT_MIN = -9223372036854775808
+
+// "00" から "99" までを並べた表。2 桁ずつ変換するのに使う。
+fn rt_digits() -> str {
+  return "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+}
+
+// n を 10 進数にして、end の直前に置く。書き始めの場所を返す。
+fn rt_format_i64(end: i64, n: i64) -> i64 {
+  if n == RT_MIN { // 符号を反転できない唯一の数
+    let p = rt_format_i64(end, 223372036854775808)
+    store8(p - 1, '9')
+    store8(p - 2, '-')
+    return p - 2
+  }
+  if n < 0 {
+    let p = rt_format_u63(end, -n, str_ptr(rt_digits()))
+    store8(p - 1, '-')
+    return p - 1
+  }
+  return rt_format_u63(end, n, str_ptr(rt_digits()))
+}
+
+fn rt_format_u63(end: i64, n: i64, table: i64) -> i64 {
+  let mut p = end
+  let mut v = n
+  while v >= 100000000 { // 大きい数は 8 桁ずつ
+    let q = v / 100000000
+    p = p - 8
+    store64(p, rt_8digits(v - q * 100000000))
+    v = q
+  }
+  while v >= 100 {
+    let q = v / 100
+    p = p - 2
+    store16(p, load16(table + (v - q * 100) * 2))
+    v = q
+  }
+  if v >= 10 {
+    p = p - 2
+    store16(p, load16(table + v * 2))
+    return p
+  }
+  p = p - 1
+  store8(p, '0' + v)
+  return p
+}
+
+// 8 桁の数を、8 つの文字を並べた 1 つの整数にする。4 桁 2 つ、2 桁 4 つ、1 桁 8 つと、
+// 1 つの整数の中で同時に割っていく。10486 を掛けて 2^20 で割ると、100 で割った商に、
+// 103 を掛けて 2^10 で割ると、10 で割った商になる (この桁数の範囲では、誤差が出ない)。
+fn rt_8digits(v: i64) -> i64 {
+  let high = v / 10000
+  let fours = wrap_add(high, wrap_mul(v - high * 10000, 0x100000000))
+  let hundreds = shift_right(wrap_mul(fours, 10486), 20) & 0x0000007f0000007f
+  let twos = wrap_add(hundreds, wrap_mul(wrap_add(fours, wrap_mul(hundreds, -100)), 0x10000))
+  let tens = shift_right(wrap_mul(twos, 103), 10) & 0x000f000f000f000f
+  let ones = wrap_add(twos, wrap_mul(tens, -10))
+  return wrap_add(wrap_add(tens, wrap_mul(ones, 256)), 0x3030303030303030)
+}
+
+fn to_str(n: i64) -> str {
+  let end = alloc(24) + 24
+  let start = rt_format_i64(end, n)
+  return make_str(start, end - start)
+}
+
+fn rt_concat(a: str, b: str) -> str {
+  let p = alloc(a.len + b.len)
+  copy(p, str_ptr(a), a.len)
+  copy(p + a.len, str_ptr(b), b.len)
+  return make_str(p, a.len + b.len)
+}
+
+fn rt_str_eq(a: str, b: str) -> bool {
+  let n = a.len
+  if n != b.len { return false }
+  let p = str_ptr(a)
+  let q = str_ptr(b)
+  if n >= 8 {
+    let mut i = 0
+    while i < n - 8 {
+      if load64(p + i) != load64(q + i) { return false }
+      i = i + 8
+    }
+    return load64(p + n - 8) == load64(q + n - 8) // 端数は、前と重ねて比べる
+  }
+  if n >= 4 { return load32(p) == load32(q) && load32(p + n - 4) == load32(q + n - 4) }
+  let mut i = 0
+  while i < n {
+    if load8(p + i) != load8(q + i) { return false }
+    i = i + 1
+  }
+  return true
+}
+
+// ---- 乱数 ----
+//
+// OS が集めた、予測できない乱数を使う。ガチャの結果を外から当てられないようにするため。
+
+const RT_RANDOM_SIZE = 256 // 1 回に OS から受け取る量
+
+global rt_random_buf: i64
+global rt_random_left: i64 // まだ使っていない数
+
+fn rt_random64() -> i64 {
+  if rt_random_left == 0 {
+    if rt_random_buf == 0 {
+      rt_random_buf = syscall(9, 0, 4096, 3, 0x22, -1, 0) // mmap
+      if rt_random_buf < 0 && rt_random_buf > -4096 { panic("乱数の場所を確保できません") }
+    }
+    if syscall(318, rt_random_buf, RT_RANDOM_SIZE, 0, 0, 0, 0) != RT_RANDOM_SIZE { panic("OS から乱数を受け取れません") }
+    rt_random_left = RT_RANDOM_SIZE / 8
+  }
+  rt_random_left = rt_random_left - 1
+  let p = rt_random_buf + rt_random_left * 8
+  let v = load64(p)
+  store64(p, 0) // 使った乱数は残さない
+  return v
+}
+
+// 0 以上 n 未満の整数を、どれも同じ確率で返す。
+//
+// 単純に n で割った余りを使うと、小さい数が少しだけ出やすくなる。そこで、n が収まる
+// 最小の桁数だけ乱数を取り、n 以上なら引き直す。
+fn random(n: i64) -> i64 {
+  if n < 1 { panic("random には 1 以上の数を渡します") }
+  if n == 1 { return 0 }
+  let top = 1 << high_bit(n - 1)
+  let mask = (top - 1) | top
+  while true {
+    let v = rt_random64() & mask
+    if v < n { return v }
+  }
+}
+
+// 新しい ID。重なることは、まず起きない (1 億個作っても、重なりがある確率は 0.1% 未満)。
+fn new_id() -> i64 {
+  while true {
+    let v = rt_random64() & 0x7fffffffffffffff
+    if v != 0 { return v }
+  }
+}
+
+// ---- 複製 ----
+
+// 構造体かリスト p を、入れ子の中身まで複製する。shape は、コンパイラが作った形の説明。
+//   構造体: [0][大きさ][入れ子の数] の後に、[項目の位置][その形] の並び
+//   リスト: [1][要素の大きさ][上限][要素の形。入れ子でなければ 0]
+fn rt_clone(p: i64, shape: i64) -> i64 {
+  let size = load64(shape + 8)
+  let n = load64(shape + 16)
+  let mut i = 0
+  if load64(shape) == 0 {
+    let q = alloc(size)
+    copy(q, p, size)
+    while i < n {
+      let at_field = load64(shape + 24 + i * 16)
+      store64(q + at_field, rt_clone(load64(p + at_field), load64(shape + 32 + i * 16)))
+      i = i + 1
+    }
+    return q
+  }
+  let used = load64(p)
+  let q = alloc(8 + n * size)
+  copy(q, p, 8 + used * size)
+  let inner = load64(shape + 24)
+  if inner != 0 {
+    while i < used {
+      store64(q + 8 + i * 8, rt_clone(load64(p + 8 + i * 8), inner))
+      i = i + 1
+    }
+  }
+  return q
+}

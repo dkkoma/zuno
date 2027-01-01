@@ -1,0 +1,514 @@
+// JSON の読み書き。型ごとの処理は internal/server が生成し、ここの部品を呼ぶ。
+//
+// 読むとき、サーバーは本文の直後に 0 を置いておく。0 は JSON のどこにも
+// 現れないので、「終わりに達したか」を 1 文字ごとに調べる必要がない。
+
+global rt_js: i64     // 次に読む場所
+global rt_js_end: i64 // 本文の終わり
+
+global rt_out: i64     // 次に書く場所
+global rt_out_end: i64 // これ以上は書けない
+
+// ---- 読む ----
+
+// 空白を飛ばし、次の文字を返す。
+fn rt_ws() -> i64 {
+  let mut p = rt_js
+  let mut c = load8(p)
+  while c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+    p = p + 1
+    c = load8(p)
+  }
+  rt_js = p
+  return c
+}
+
+// 次の文字が want なら読み進める。
+fn rt_json_accept(want: i64) -> bool {
+  let c = load8(rt_js)
+  if c != want && (c > ' ' || rt_ws() != want) { return false }
+  rt_js = rt_js + 1
+  return true
+}
+
+fn rt_json_expect(want: i64) {
+  if rt_ws() != want { throw("BadRequest") }
+  rt_js = rt_js + 1
+}
+
+// 本文を最後まで読んだことを確かめる。
+fn rt_json_finish() {
+  rt_ws()
+  if rt_js != rt_js_end { throw("BadRequest") }
+}
+
+fn rt_is_digit(c: i64) -> bool { return c >= '0' && c <= '9' }
+
+// 整数を読む。123 のほか、"123" と 123.0 も受け付ける。
+// Godot は JSON の数値を全て float にするので、大きい数は文字列で届き、
+// 小さい数は 123.0 の形で届くことがある。
+fn rt_json_i64() -> i64 {
+  if load8(rt_js) <= ' ' { rt_ws() }
+  return rt_json_i64_at(rt_js)
+}
+
+// 8 バイトの中で数字ではない場所に、0 でないビットを立てる。全て数字なら 0 を返す。
+// 数字は 0x30 から 0x39 なので、上の 4 ビットがどれも 3 で、6 を足しても 3 のままなら数字。
+// 6 を足したときの繰り上がりで後ろのバイトがずれることはあるが、最初の場所は必ず正しい。
+fn rt_not_digits(x: i64) -> i64 {
+  let high = -0x0f0f0f0f0f0f0f10 // 0xf0f0f0f0f0f0f0f0
+  let threes = 0x3030303030303030
+  return x & high ^ threes | (wrap_add(x, 0x0606060606060606) & high ^ threes)
+}
+
+// 8 桁を 1 度に変換する。隣り合う 1 桁同士を 2 桁に、2 桁同士を 4 桁に、とまとめる。
+fn rt_parse_8digits(x: i64) -> i64 {
+  let ones = x & 0x0f0f0f0f0f0f0f0f
+  let twos = wrap_add(wrap_mul(ones, 10), shift_right(ones, 8)) // 偶数番目のバイトに 2 桁ずつ
+  let a = wrap_mul(twos & 0x000000ff000000ff, 0x000f424000000064) // 1000000 と 100 を掛ける
+  let b = wrap_mul(shift_right(twos, 16) & 0x000000ff000000ff, 0x0000271000000001) // 10000 と 1
+  return shift_right(wrap_add(a, b), 32)
+}
+
+fn rt_json_i64_at(start: i64) -> i64 {
+  let mut p = start
+  let mut c = load8(p)
+  let quoted = c == '"'
+  if quoted {
+    p = p + 1
+    c = load8(p)
+  }
+  let negative = c == '-'
+  if negative {
+    p = p + 1
+    c = load8(p)
+  }
+  if c < '0' || c > '9' { throw("BadRequest") }
+  let second = load8(p + 1)
+  if second < '0' || second > '9' { // 1 桁だけの数は多いので、先に済ませる
+    if second != '.' && !quoted && second | 32 != 'e' {
+      rt_js = p + 1
+      if negative { return '0' - c }
+      return c - '0'
+    }
+  } else if c == '0' {
+    throw("BadRequest")
+  }
+
+  // 8 桁までを 1 度に変換する。16 桁までは絶対にあふれない。
+  let word = load64(p)
+  let others = rt_not_digits(word)
+  let mut v = 0
+  if others != 0 {
+    // 数字が n 個だけなら、上に詰めて下に 0 を入れる。0123 のように、前に 0 が並んだ 8 桁と同じになる。
+    let n = low_bit(others) >> 3
+    v = rt_parse_8digits(shift_left(word, 64 - n * 8))
+    p = p + n
+  } else {
+    v = rt_parse_8digits(word)
+    p = p + 8
+    let next = load64(p)
+    if rt_not_digits(next) == 0 {
+      v = v * 100000000 + rt_parse_8digits(next)
+      p = p + 8
+    }
+  }
+  c = load8(p)
+  // 残りは 1 桁ずつ。最小値も扱えるように、負の数として足していく。
+  v = -v
+  while c >= '0' && c <= '9' {
+    if v < -922337203685477580 { throw("BadRequest") }
+    v = v * 10
+    if v < RT_MIN + (c - '0') { throw("BadRequest") }
+    v = v - (c - '0')
+    p = p + 1
+    c = load8(p)
+  }
+  if c == '.' {
+    p = p + 1
+    if load8(p) != '0' { throw("BadRequest") }
+    while load8(p) == '0' { p = p + 1 }
+    c = load8(p)
+  }
+  if quoted {
+    if c != '"' { throw("BadRequest") }
+    p = p + 1
+  } else if c >= '0' && c <= '9' || c == 'e' || c == 'E' {
+    throw("BadRequest")
+  }
+  rt_js = p
+  if negative { return v }
+  if v == RT_MIN { throw("BadRequest") }
+  return -v
+}
+
+fn rt_json_i32() -> i32 {
+  let v = rt_json_i64()
+  if v < -2147483648 || v > 2147483647 { throw("BadRequest") }
+  return v
+}
+
+// null なら読み進めて true を返す。
+fn rt_json_null() -> bool {
+  if load8(rt_js) != 'n' && rt_ws() != 'n' { return false }
+  if load32(rt_js) != 0x6c6c756e { throw("BadRequest") } // "null"
+  rt_js = rt_js + 4
+  return true
+}
+
+// 範囲の決まった値と、文字数の上限がある文字列。
+fn rt_json_i64_in(min: i64, max: i64) -> i64 {
+  let v = rt_json_i64()
+  if v < min || v > max { rt_json_out_of_range() }
+  return v
+}
+
+fn rt_json_i32_in(min: i64, max: i64) -> i32 { return rt_json_i64_in(min, max) }
+
+fn rt_json_str_in(limit: i64) -> str {
+  let s = rt_json_str()
+  if s.len > limit && rt_str_chars(s) > limit { rt_json_out_of_range() } // バイト数は、文字数より少なくならない
+  return s
+}
+
+// 文字の数。UTF-8 の 2 バイト目からは、上の 2 ビットが必ず 10 になる。
+fn rt_str_chars(s: str) -> i64 {
+  let mut n = 0
+  let mut p = str_ptr(s)
+  let end = p + s.len
+  while p < end {
+    if load8(p) & 0xc0 != 0x80 { n = n + 1 }
+    p = p + 1
+  }
+  return n
+}
+
+fn rt_json_bool() -> bool {
+  let c = rt_ws()
+  let p = rt_js
+  if c == 't' && load8(p + 1) == 'r' && load8(p + 2) == 'u' && load8(p + 3) == 'e' {
+    rt_js = p + 4
+    return true
+  }
+  if c == 'f' && load8(p + 1) == 'a' && load8(p + 2) == 'l' && load8(p + 3) == 's' && load8(p + 4) == 'e' {
+    rt_js = p + 5
+    return false
+  }
+  throw("BadRequest")
+}
+
+// 文字列を読む。\ がなければコピーせず、受信バッファの中をそのまま指す。
+fn rt_json_str() -> str {
+  if load8(rt_js) != '"' && rt_ws() != '"' { throw("BadRequest") }
+  let start = rt_js + 1
+  let mut p = start
+  while true {
+    p = scan_json(p)
+    let mut c = load8(p)
+    if c == '"' {
+      rt_js = p + 1
+      return make_str(start, p - start)
+    }
+    if c == '\\' { return rt_json_str_escaped(start) }
+    if c < 32 { throw("BadRequest") }
+    while c >= 128 {
+      // 日本語の大半は、0xe1 から 0xec で始まる 3 バイト。先にまとめて調べる。
+      if c > 0xe0 && c < 0xed && load32(p) & 0xc0c000 == 0x808000 {
+        p = p + 3
+      } else {
+        p = p + rt_utf8_len(p)
+      }
+      c = load8(p)
+    }
+  }
+}
+
+// p から始まる UTF-8 の 1 文字の長さを返す。不正な並びなら中断する。
+fn rt_utf8_len(p: i64) -> i64 {
+  let a = load8(p)
+  let b = load8(p + 1)
+  if a >= 0xc2 && a <= 0xdf {
+    if b & 0xc0 == 0x80 { return 2 }
+  } else if a >= 0xe0 && a <= 0xef {
+    let mut low = 0x80
+    let mut high = 0xbf
+    if a == 0xe0 { low = 0xa0 }  // 短く書ける文字を長く書いたもの
+    if a == 0xed { high = 0x9f } // サロゲート
+    if b >= low && b <= high && load8(p + 2) & 0xc0 == 0x80 { return 3 }
+  } else if a >= 0xf0 && a <= 0xf4 {
+    let mut low = 0x80
+    let mut high = 0xbf
+    if a == 0xf0 { low = 0x90 }
+    if a == 0xf4 { high = 0x8f } // U+10FFFF まで
+    if b >= low && b <= high && load8(p + 2) & 0xc0 == 0x80 && load8(p + 3) & 0xc0 == 0x80 { return 4 }
+  }
+  throw("BadRequest")
+}
+
+// \ を含む文字列を、解釈しながらアリーナに書く。
+// 書いた結果が元より長くなることはないので、残りの長さだけ確保し、余りは返す。
+fn rt_json_str_escaped(start: i64) -> str {
+  let out = alloc(rt_js_end - start)
+  let mut q = out
+  let mut p = start
+  while true {
+    let c = load8(p)
+    if c == '"' {
+      rt_js = p + 1
+      rt_arena = (q + 7) / 8 * 8
+      return make_str(out, q - out)
+    }
+    if c < 32 { throw("BadRequest") }
+    if c == '\\' {
+      let e = load8(p + 1)
+      p = p + 2
+      if e == 'u' {
+        let mut code = rt_hex4(p)
+        p = p + 4
+        if code >= 0xd800 && code <= 0xdbff { // 2 つ組で 1 文字を表す
+          if load8(p) != '\\' || load8(p + 1) != 'u' { throw("BadRequest") }
+          let low = rt_hex4(p + 2)
+          if low < 0xdc00 || low > 0xdfff { throw("BadRequest") }
+          code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00)
+          p = p + 6
+        } else if code >= 0xdc00 && code <= 0xdfff {
+          throw("BadRequest")
+        }
+        q = rt_put_utf8(q, code)
+      } else {
+        store8(q, rt_unescape(e))
+        q = q + 1
+      }
+    } else {
+      let mut n = 1
+      if c >= 128 { n = rt_utf8_len(p) }
+      copy(q, p, n)
+      p = p + n
+      q = q + n
+    }
+  }
+}
+
+fn rt_unescape(e: i64) -> i64 {
+  if e == '"' || e == '\\' || e == '/' { return e }
+  if e == 'n' { return '\n' }
+  if e == 't' { return '\t' }
+  if e == 'r' { return '\r' }
+  if e == 'b' { return 8 }
+  if e == 'f' { return 12 }
+  throw("BadRequest")
+}
+
+fn rt_hex4(p: i64) -> i64 {
+  let mut v = 0
+  let mut i = 0
+  while i < 4 {
+    let c = load8(p + i)
+    let lower = c | 32
+    if c >= '0' && c <= '9' {
+      v = v * 16 + (c - '0')
+    } else if lower >= 'a' && lower <= 'f' {
+      v = v * 16 + (lower - 'a' + 10)
+    } else {
+      throw("BadRequest")
+    }
+    i = i + 1
+  }
+  return v
+}
+
+fn rt_put_utf8(q: i64, code: i64) -> i64 {
+  if code < 0x80 {
+    store8(q, code)
+    return q + 1
+  }
+  if code < 0x800 {
+    store8(q, 0xc0 | code >> 6)
+    store8(q + 1, 0x80 | code & 63)
+    return q + 2
+  }
+  if code < 0x10000 {
+    store8(q, 0xe0 | code >> 12)
+    store8(q + 1, 0x80 | code >> 6 & 63)
+    store8(q + 2, 0x80 | code & 63)
+    return q + 3
+  }
+  store8(q, 0xf0 | code >> 18)
+  store8(q + 1, 0x80 | code >> 12 & 63)
+  store8(q + 2, 0x80 | code >> 6 & 63)
+  store8(q + 3, 0x80 | code & 63)
+  return q + 4
+}
+
+// 知らない項目の値を読み飛ばす。新しいクライアントが項目を足しても動くように。
+fn rt_json_skip(depth: i64) {
+  if depth > 32 { throw("BadRequest") }
+  let c = rt_ws()
+  if c == '"' {
+    rt_json_str()
+  } else if c == 't' || c == 'f' {
+    rt_json_bool()
+  } else if c == 'n' {
+    if load8(rt_js + 1) != 'u' || load8(rt_js + 2) != 'l' || load8(rt_js + 3) != 'l' { throw("BadRequest") }
+    rt_js = rt_js + 4
+  } else if c == '[' {
+    rt_js = rt_js + 1
+    if rt_json_accept(']') { return }
+    rt_json_skip(depth + 1)
+    while rt_json_accept(',') { rt_json_skip(depth + 1) }
+    rt_json_expect(']')
+  } else if c == '{' {
+    rt_js = rt_js + 1
+    if rt_json_accept('}') { return }
+    while true {
+      rt_json_str()
+      rt_json_expect(':')
+      rt_json_skip(depth + 1)
+      if !rt_json_accept(',') { break }
+    }
+    rt_json_expect('}')
+  } else {
+    rt_json_skip_number()
+  }
+}
+
+fn rt_skip_digits(start: i64) -> i64 {
+  let mut p = start
+  if !rt_is_digit(load8(p)) { throw("BadRequest") }
+  while rt_is_digit(load8(p)) { p = p + 1 }
+  return p
+}
+
+fn rt_json_skip_number() {
+  let mut p = rt_js
+  if load8(p) == '-' { p = p + 1 }
+  if load8(p) == '0' { p = p + 1 } else { p = rt_skip_digits(p) }
+  if load8(p) == '.' { p = rt_skip_digits(p + 1) }
+  if load8(p) | 32 == 'e' {
+    p = p + 1
+    if load8(p) == '+' || load8(p) == '-' { p = p + 1 }
+    p = rt_skip_digits(p)
+  }
+  rt_js = p
+}
+
+// ---- 書く ----
+
+// n バイト書けることを確かめる。
+fn rt_room(n: i64) {
+  if n > rt_out_end - rt_out { panic("レスポンスかログの大きさの上限を超えました") }
+}
+
+fn rt_put(s: str) {
+  if s.len > rt_out_end - rt_out { rt_room(s.len) }
+  copy(rt_out, str_ptr(s), s.len)
+  rt_out = rt_out + s.len
+}
+
+fn rt_put_i32(n: i64) {
+  if n >= 0 && n < 10000 { // 小さい数が多いので、桁数を先に調べて、その場に書く
+    rt_room(4)
+    let p = rt_out
+    if n < 10 {
+      store8(p, '0' + n)
+      rt_out = p + 1
+      return
+    }
+    let table = str_ptr(rt_digits())
+    if n < 100 {
+      store16(p, load16(table + n * 2))
+      rt_out = p + 2
+      return
+    }
+    let q = n / 100
+    let rest = load16(table + (n - q * 100) * 2)
+    if q < 10 {
+      store8(p, '0' + q)
+      store16(p + 1, rest)
+      rt_out = p + 3
+      return
+    }
+    store16(p, load16(table + q * 2))
+    store16(p + 2, rest)
+    rt_out = p + 4
+    return
+  }
+  rt_room(48)
+  // 桁数は変換するまで分からないので、後ろに詰めて書いてから前へ動かす。最長でも 20 文字。
+  let p = rt_out
+  let start = rt_format_i64(p + 24, n)
+  store64(p, load64(start))
+  store64(p + 8, load64(start + 8))
+  store64(p + 16, load64(start + 16))
+  rt_out = p + (p + 24 - start)
+}
+
+// i64 は文字列にして送る。Godot の JSON は数値を float にするため、
+// 2^53 を超える ID などが壊れてしまう。
+fn rt_put_i64(n: i64) {
+  rt_room(49)
+  let p = rt_out
+  store8(p, '"')
+  let start = rt_format_i64(p + 25, n)
+  let size = p + 25 - start
+  store64(p + 1, load64(start))
+  store64(p + 9, load64(start + 8))
+  store64(p + 17, load64(start + 16))
+  store8(p + 1 + size, '"')
+  rt_out = p + size + 2
+}
+
+fn rt_put_bool(b: bool) {
+  if b { rt_put("true") } else { rt_put("false") }
+}
+
+fn rt_escaped_len(p: i64, size: i64) -> i64 {
+  let mut total = size
+  let mut i = 0
+  while i < size {
+    let c = load8(p + i)
+    if c == '"' || c == '\\' || c == '\n' {
+      total = total + 1
+    } else if c < 32 {
+      total = total + 5
+    }
+    i = i + 1
+  }
+  return total
+}
+
+fn rt_put_str(s: str) {
+  let p = str_ptr(s)
+  // 1 文字が最大 6 文字 (\u001f) になる。その分の空きがなければ、正確に数える。
+  if s.len * 6 + 2 > rt_out_end - rt_out { rt_room(rt_escaped_len(p, s.len) + 2) }
+  let mut q = rt_out
+  store8(q, '"')
+  q = q + 1
+  let mut i = 0
+  while true {
+    let n = copy_plain(q, p + i, s.len - i)
+    i = i + n
+    q = q + n
+    if i == s.len { break }
+    let c = load8(p + i)
+    if c < 32 || c == '"' || c == '\\' {
+      store8(q, '\\')
+      if c == '"' || c == '\\' {
+        store8(q + 1, c)
+        q = q + 2
+      } else if c == '\n' {
+        store8(q + 1, 'n')
+        q = q + 2
+      } else {
+        store32(q + 1, 0x30303075) // u000
+        if c >= 16 { store8(q + 4, '1') }
+        let low = c & 15
+        if low < 10 { store8(q + 5, '0' + low) } else { store8(q + 5, 'a' + low - 10) }
+        q = q + 6
+      }
+    }
+    i = i + 1
+  }
+  store8(q, '"')
+  rt_out = q + 1
+}
