@@ -83,8 +83,8 @@ api /home () -> { player: Player, items: [PlayerItem; ..100] } auth player_id {
 // 1 日 1 回のボーナス。同じ日の行が既にあれば、insert が失敗する。
 api /bonus () -> { day: GameDay, gems: i32, next: Instant } auth player_id idempotent {
   let day = today()
-  LoginBonus.insert({ player_id, day }) else fail AlreadyReceived
   let mut player = Player.lock(player_id) else fail UnknownPlayer
+  LoginBonus.insert({ player_id, day }) else fail AlreadyReceived
   player.gems = player.gems + BONUS_GEMS
   log BonusReceived { day, gems: player.gems }
   return { day, gems: player.gems, next: day_start(day + 1) }

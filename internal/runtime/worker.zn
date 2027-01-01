@@ -97,6 +97,8 @@ struct RtWorker {
   join_name: i64 // その文の、重複したときの名前の場所
   tail: str      // その文の後ろに付けるもの
   grouped: bool  // 読み取りをまとめて送る準備中か
+  locks: i64      // 頼んだ lock ごとに、SQL を送ったか (下のビットから順に)
+  lock_count: i64 // そのうち、まだ結果を受け取っていない数
   found: bool    // 前に成功していた記録が見つかったか
   rows: i64      // lock で読んだ行の数
   request: i64   // リクエストのハッシュの場所

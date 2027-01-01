@@ -257,11 +257,12 @@ table Visit { id: i64 key, day: GameDay key, at: Instant }
 table Row { id: i64 key, n: i32 }
 event Visited { at: Instant, day: GameDay, list: [Instant; ..2] }
 api /ping () { }
-api /visit (id: i64, day: GameDay, at: Instant) -> { visits: [Visit; ..10] } {
+api /visit (id: i64, day: GameDay, at: Instant) {
   Visit.insert({ id, day, at }) else fail Already
   log Visited { at, day, list: [at, now()] }
-  let visits: [Visit; ..10] = Visit.list(id)
-  return { visits }
+}
+api /visits (id: i64, days: [GameDay; ..3]) -> { visits: [Visit; ..3] } {
+  return { visits: Visit.get_all(id, days) }
 }
 api /get (id: i64, day: GameDay) -> { visit: Visit } {
   let mut visit = Visit.lock(id, day) else fail NoVisit
@@ -277,10 +278,13 @@ api /wait (id: i64) -> { before: Instant, after: Instant, today: GameDay } {
 	s := startBinary(t, build(t, src), db.env()...)
 	db.sql(t, "INSERT INTO `Row` VALUES (1, 0)")
 
-	if status, got := s.post(t, "/visit", `{"id":1,"day":"2027-01-01","at":"2026-12-31T19:00:00.123Z"}`); status != 200 || got != `{"visits":[{"id":"1","day":"2027-01-01","at":1798743600123}]}` {
+	if status, got := s.post(t, "/visit", `{"id":1,"day":"2027-01-01","at":"2026-12-31T19:00:00.123Z"}`); status != 200 || got != `{}` {
 		t.Errorf("%d %s", status, got)
 	}
-	if status, got := s.post(t, "/visit", `{"id":1,"day":"1969-12-31","at":-1}`); status != 200 || got != `{"visits":[{"id":"1","day":"1969-12-31","at":-1},{"id":"1","day":"2027-01-01","at":1798743600123}]}` {
+	if status, got := s.post(t, "/visit", `{"id":1,"day":"1969-12-31","at":-1}`); status != 200 || got != `{}` {
+		t.Errorf("%d %s", status, got)
+	}
+	if status, got := s.post(t, "/visits", `{"id":1,"days":["2027-01-01","2027-01-02","1969-12-31"]}`); status != 200 || got != `{"visits":[{"id":"1","day":"1969-12-31","at":-1},{"id":"1","day":"2027-01-01","at":1798743600123}]}` {
 		t.Errorf("%d %s", status, got)
 	}
 	if status, got := s.post(t, "/get", `{"id":1,"day":"2027-01-01"}`); status != 200 || got != `{"visit":{"id":"1","day":"2027-01-01","at":1798743601123}}` {

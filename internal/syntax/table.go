@@ -51,12 +51,14 @@ func (t *Table) check() error {
 //
 //	get(key) lock(key)            1 行
 //	list(key の前半)              全部の行。リストの上限を超えたらエラー
+//	get_all(key の前半, 最後の key のリスト) lock_all(…)   ある行だけを、key の順に
 //	first(key の前半) last(…)     key の小さいほうから、大きいほうから、上限の数まで
 //	first_after(…, k) last_before(…, k)   その続き
 //	get_by_device(値) など        index か unique を付けた項目で引く
 type Query struct {
-	Kind  string   // get、lock、list、first、last
+	Kind  string   // get、lock、get_all、lock_all、list、first、last
 	Same  []*Field // 引数と等しい項目
+	In    *Field   // 最後の引数のリストに入っている項目。なければ nil
 	Next  *Field   // 続きを読むときに、最後の引数と比べる項目。なければ nil
 	Func  string   // 生成する関数の名前
 	Least int      // 引数の数の範囲
@@ -66,10 +68,15 @@ type Query struct {
 // One は、1 行だけを読むか。
 func (q *Query) One() bool { return q.Kind == "get" || q.Kind == "lock" }
 
+// Lock は、行を確保するか。
+func (q *Query) Lock() bool { return q.Kind == "lock" || q.Kind == "lock_all" }
+
 // Args は、引数と同じ順の項目。
 func (q *Query) Args() []*Field {
-	if q.Next != nil {
-		return append(append([]*Field{}, q.Same...), q.Next)
+	for _, last := range []*Field{q.In, q.Next} {
+		if last != nil {
+			return append(append([]*Field{}, q.Same...), last)
+		}
 	}
 	return q.Same
 }
@@ -92,7 +99,7 @@ func (t *Table) Query(method string, n int) *Query {
 	next := false
 	if q.Same == nil {
 		switch method {
-		case "get", "lock":
+		case "get", "lock", "get_all", "lock_all":
 			q.Least, q.Most = t.Keys, t.Keys
 		case "list":
 			q.Least, q.Most = 1, t.Keys
@@ -112,18 +119,20 @@ func (t *Table) Query(method string, n int) *Query {
 			q.Same, q.Next = t.Fields[:n-1], t.Fields[n-1]
 		}
 		q.Func = "rt_" + method + "_" + t.Name
-		if !q.One() {
+		if method == "get_all" || method == "lock_all" {
+			q.Same, q.In = t.Fields[:n-1], t.Fields[n-1]
+		} else if !q.One() {
 			q.Func += fmt.Sprintf("_%d", n)
 		}
 	}
 	switch q.Kind {
-	case "get", "lock", "list", "first", "last":
+	case "get", "lock", "get_all", "lock_all", "list", "first", "last":
 		return q
 	}
 	return nil
 }
 
-// EachCall は、文の並びに含まれる全ての関数呼び出しに visit を呼ぶ。
+// EachCall は、文の並びに含まれる全ての関数呼び出しに、実行する順に visit を呼ぶ。
 func EachCall(stmts []Stmt, visit func(*Call)) {
 	var expr func(x Expr)
 	expr = func(x Expr) {
@@ -134,10 +143,10 @@ func EachCall(stmts []Stmt, visit func(*Call)) {
 			expr(x.X)
 			expr(x.Y)
 		case *Call:
-			visit(x)
 			for _, arg := range x.Args {
 				expr(arg)
 			}
+			visit(x)
 		case *Select:
 			expr(x.X)
 		case *Index:

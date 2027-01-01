@@ -77,6 +77,14 @@ func (c *checker) tableCall(x *syntax.Call, table *syntax.Table, hint *syntax.Ty
 			return err
 		}
 		name = query.Func
+		if query.In != nil {
+			if err := c.readAll(x, table, query, args, hint); err != nil {
+				return err
+			}
+			typed := syntax.Typed{Pos: x.Pos, Type: x.Type}
+			return c.tableFunc(x, name, append(args, &syntax.Call{Typed: typed, Name: "uninit"},
+				&syntax.IntLit{Typed: syntax.Typed{Pos: x.Pos, Type: syntax.Int}, Value: x.Type.Cap}))
+		}
 		for i, f := range query.Args() {
 			typ := f.Type
 			if typ.Opt != nil { // 値のない行は引けない
@@ -126,6 +134,19 @@ func (c *checker) tableCall(x *syntax.Call, table *syntax.Table, hint *syntax.Ty
 		}
 		name = fmt.Sprintf("rt_delete_%s_%d", table.Name, len(args))
 
+	case "lock_or":
+		if err := count(1, 1); err != nil {
+			return err
+		}
+		if err := c.want(&args[0], row); err != nil {
+			return err
+		}
+		x.Type = row
+		if x.Else == "" { // unique の項目が、他の行と同じだったとき
+			x.Else = "Duplicate"
+		}
+		args = append(args, str(x.Else))
+
 	case "insert", "add":
 		if err := count(1, 1); err != nil {
 			return err
@@ -153,9 +174,44 @@ func (c *checker) tableCall(x *syntax.Call, table *syntax.Table, hint *syntax.Ty
 			}
 			return syntax.Errorf(x.Pos, "%s は使えません。%s に、%s を付けた %s という項目が必要です", method, table.Name, want, by)
 		}
-		return syntax.Errorf(x.Pos, "テーブルに %s という操作はありません。get、lock、list、first、last、insert、add、delete などが使えます", method)
+		return syntax.Errorf(x.Pos, "テーブルに %s という操作はありません。get、lock、list、first、last、get_all、lock_all、lock_or、insert、add、delete などが使えます", method)
 	}
 	return c.tableFunc(x, name, args)
+}
+
+// readAll は get_all と lock_all の引数と、結果の型を決める。
+//
+//	let items = PlayerItem.lock_all(player_id, item_ids)   item_ids が [i32; ..5] なら、items は [PlayerItem; ..5]
+func (c *checker) readAll(x *syntax.Call, table *syntax.Table, query *syntax.Query, args []syntax.Expr, hint *syntax.Type) error {
+	for i, f := range query.Same {
+		if err := c.want(&args[i], f.Type); err != nil {
+			return err
+		}
+	}
+	last := &args[len(args)-1]
+	want := &syntax.Type{Name: fmt.Sprintf("[%s]", query.In.Type), Elem: query.In.Type}
+	if lit, ok := (*last).(*syntax.ListLit); ok {
+		want.Cap = int64(len(lit.Elems))
+	}
+	got, err := c.expr(last, want)
+	if err != nil {
+		return err
+	}
+	if got.Elem == nil || !syntax.Same(got.Elem, query.In.Type) {
+		return syntax.Errorf((*last).Position(), "%s のリストが必要ですが、%s です", query.In.Type, got)
+	}
+	if x.Else != "" {
+		return syntax.Errorf(x.Pos, "%s に else fail は付けられません。なかった行は、結果に入りません", query.Kind)
+	}
+	row := c.types[table.Name]
+	x.Type = &syntax.Type{Name: fmt.Sprintf("[%s; ..%d]", row, got.Cap), Elem: row, Cap: got.Cap}
+	if hint != nil && hint.Elem == row {
+		if hint.Cap < got.Cap {
+			return syntax.Errorf(x.Pos, "リストの上限が足りません。引数のリストと同じ %d 以上にします", got.Cap)
+		}
+		x.Type = hint
+	}
+	return nil
 }
 
 // tableFunc は、呼び出しの相手を、生成した関数 name に決める。

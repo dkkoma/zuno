@@ -114,7 +114,7 @@ func File(file *syntax.File) error {
 	for _, fn := range file.Funcs {
 		fn.Body = c.batch(fn.Body)
 	}
-	return nil
+	return c.order()
 }
 
 // declare は、定義された名前を全て登録する。使う場所より後ろで定義してもよい。

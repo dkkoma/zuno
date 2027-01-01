@@ -32,8 +32,8 @@ api /device (device: str) -> { p: Player } {
 // 同じ行を、key と別の項目の両方で確保しても、1 つの行として扱う。
 api /both (id: i64, device: str) -> { gems: i32 } {
   let mut a = Player.lock(id) else fail None
-  a.gems = a.gems + 1
   let mut b = Player.lock_by_device(device) else fail NoDevice
+  a.gems = a.gems + 1
   b.gems = b.gems + 10
   return { gems: a.gems }
 }
@@ -62,14 +62,12 @@ api /mail (id: i64, from: i32) -> { first: [Mail; ..2], last: [Mail; ..2], after
 }
 api /mail/send (id: i64, mail_id: i32, title: str(10)) { Mail.insert({ player_id: id, mail_id, title }) else fail Sent }
 api /mail/delete (id: i64, mail_id: i32) { Mail.delete(id, mail_id) }
-api /leave (id: i64, again: bool) -> { mails: [Mail; ..9] } {
+api /leave (id: i64, again: bool) {
   let mut p = Player.lock(id) else fail None
   p.gems = 7
   Mail.delete_all(id)
   Player.delete(id)
   if again { Player.insert({ id, device: "new", guild: 9, gems: 1 }) }
-  let mails: [Mail; ..9] = Mail.list(id)
-  return { mails }
 }
 table Bag { player_id: i64 key
   item_id: i32 key
@@ -153,9 +151,10 @@ func TestQuery(t *testing.T) {
 		{"消す", "/mail/delete", `{"id":1,"mail_id":4}`, 200, `{}`},
 		{"ないものを消す", "/mail/delete", `{"id":1,"mail_id":4}`, 200, `{}`},
 		{"消えている", "/mail", `{"id":1,"from":9}`, 200, `{"first":` + mail(1, 2) + `,"last":` + mail(5, 3) + `,"after":[],"before":` + mail(5, 3) + `,"news":[{"id":4},{"id":3}],"older":[{"id":4},{"id":3}]}`},
-		{"退会", "/leave", `{"id":1,"again":false}`, 200, `{"mails":[]}`},
+		{"退会", "/leave", `{"id":1,"again":false}`, 200, `{}`},
+		{"手紙もない", "/mail", `{"id":1,"from":9}`, 200, `{"first":[],"last":[],"after":[],"before":[],"news":[{"id":4},{"id":3}],"older":[{"id":4},{"id":3}]}`},
 		{"もういない", "/device", `{"device":"A"}`, 422, `{"error":"None"}`},
-		{"消して作り直す", "/leave", `{"id":2,"again":true}`, 200, `{"mails":[]}`},
+		{"消して作り直す", "/leave", `{"id":2,"again":true}`, 200, `{}`},
 		{"新しい行だけ", "/device", `{"device":"new"}`, 200, `{"p":` + player(2, "new", 9, 1) + `}`},
 		{"足す", "/bag", `{"id":1,"a":99,"b":1}`, 200, `{}`},
 		{"あふれたら名前が返る", "/bag", `{"id":1,"a":0,"b":99}`, 422, `{"error":"BagFull"}`},

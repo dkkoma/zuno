@@ -26,20 +26,21 @@ func (c *checker) batch(stmts []syntax.Stmt) []syntax.Stmt {
 			s.Body = c.batch(s.Body)
 		}
 		n := 0
-		made := map[string]bool{}   // ここまでの読み取りが作る変数
-		locked := map[string]bool{} // ここまでに行を確保するテーブル
-		for n < maxBatch && i+n < len(stmts) {
+		count := 0                // SQL の文の数
+		made := map[string]bool{} // ここまでの読み取りが作る変数
+		for i+n < len(stmts) {
 			let, read := readLet(stmts[i+n])
-			if read == nil || locked[read.Table.Name] && strings.HasPrefix(read.Func.Name, "rt_lock_") {
-				break // 同じ行を 2 回確保すると、2 つ目は SQL を送らないので、数が合わなくなる
+			if read == nil || !simple(read.Args[:keyCount(read)], made) {
+				break
 			}
-			if !simple(read.Args[:keyCount(read)], made) {
+			count++
+			if strings.HasPrefix(read.Func.Name, "rt_lock_or_") {
+				count++ // INSERT と SELECT
+			}
+			if count > maxBatch {
 				break
 			}
 			made[let.Name] = true
-			if strings.HasPrefix(read.Func.Name, "rt_lock_") {
-				locked[read.Table.Name] = true
-			}
 			n++
 		}
 		if n < 2 {
@@ -84,17 +85,25 @@ func readLet(stmt syntax.Stmt) (*syntax.Let, *syntax.Call) {
 	if !ok || call.Table == nil || call.Table.Master || call.Func == nil {
 		return nil, nil
 	}
+	if !readCall(call) {
+		return nil, nil
+	}
+	return let, call
+}
+
+// readCall は、テーブルの操作のうち、行を読むものか。
+func readCall(call *syntax.Call) bool {
 	for _, method := range []string{"get", "lock", "list", "first", "last"} {
 		if strings.HasPrefix(call.Func.Name, "rt_"+method+"_") {
-			return let, call
+			return true
 		}
 	}
-	return nil, nil
+	return false
 }
 
 // aggregateRead は、リストを返す読み取りか。
 func aggregateRead(read *syntax.Call) bool {
-	return !strings.HasPrefix(read.Func.Name, "rt_get_") && !strings.HasPrefix(read.Func.Name, "rt_lock_")
+	return read.Type.Elem != nil
 }
 
 // keyCount は、読み取りの引数のうち、先頭からいくつがキーか。
@@ -116,6 +125,14 @@ func simple(exprs []syntax.Expr, made map[string]bool) bool {
 			}
 		case *syntax.Select:
 			if !simple([]syntax.Expr{x.X}, made) {
+				return false
+			}
+		case *syntax.Record:
+			if !simple(x.Values, made) {
+				return false
+			}
+		case *syntax.ListLit:
+			if !simple(x.Elems, made) {
 				return false
 			}
 		case *syntax.Narrow:

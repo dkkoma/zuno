@@ -163,11 +163,15 @@ func (g *generator) collect(file *syntax.File) {
 func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	keys := t.Fields[:t.Keys]
 	name := strings.TrimPrefix(q.Func, "rt_")
-	lock := q.Kind == "lock"
+	lock := q.Lock()
 	put := func(text string) { g.p("  rt_put(%q)", text) }
 	var params, args, columns []string
 	for _, f := range q.Args() {
-		params = append(params, fmt.Sprintf("k_%s: %s", f.Name, f.Expr.Name))
+		typ := f.Expr.Name
+		if f == q.In {
+			typ = "i64" // リストの場所
+		}
+		params = append(params, fmt.Sprintf("k_%s: %s", f.Name, typ))
 		args = append(args, "k_"+f.Name)
 	}
 	with := func(list []string, more ...string) string {
@@ -190,7 +194,7 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		columns = []string{"1"}
 	}
 	// lock した行なら、もう確保しているものを使う。2 つに分かれると、片方の変更が消える。
-	byKey := len(q.Same) == t.Keys && q.Same[0] == keys[0]
+	byKey := q.One() && len(q.Same) == t.Keys && q.Same[0] == keys[0]
 
 	ask := params
 	if !q.One() {
@@ -198,11 +202,33 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	}
 	g.p("fn rt_ask_%s(%s) {", name, with(ask))
 	if lock && byKey {
-		g.p("  if rt_find_%s(%s) != 0 { return }", t.Name, with(args))
+		g.p("  if rt_find_%s(%s) != 0 {", t.Name, with(args))
+		g.p("    rt_lock_asked(0)")
+		g.p("    return")
+		g.p("  }")
+		g.p("  rt_lock_asked(1)")
 	}
 	g.p("  rt_sql_next(\"\")")
 	put("SELECT " + strings.Join(columns, ",") + " FROM " + quote(t.Name))
 	for i, f := range q.Args() {
+		if f == q.In {
+			put(map[bool]string{true: " WHERE ", false: " AND "}[i == 0] + quote(f.Name) + " IN (")
+			g.p("  let size = load64(k_%s)", f.Name)
+			g.p("  if size == 0 { rt_put(\"NULL\") }") // どの行とも等しくない
+			g.p("  for i in 0..size {")
+			g.p("    if i > 0 { rt_put(\",\") }")
+			switch at := fmt.Sprintf("k_%s + 8 + i * %d", f.Name, words(f)*8); f.Expr.Name {
+			case "str":
+				g.p("    rt_sql_str(make_str(load64(%[1]s), load64(%[1]s + 8)))", at)
+			case "bool":
+				g.p("    rt_sql_bool(load64(%s) != 0)", at)
+			default:
+				g.p("    rt_sql_%s(load64(%s))", f.Expr.Name, at)
+			}
+			g.p("  }")
+			put(")")
+			continue
+		}
 		op := "="
 		if f == q.Next {
 			op = map[string]string{"first": ">", "last": "<"}[q.Kind]
@@ -210,17 +236,20 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		put(map[bool]string{true: " WHERE ", false: " AND "}[i == 0] + quote(f.Name) + op)
 		g.p("  rt_sql_%s(k_%s)", f.Expr.Name, f.Name)
 	}
-	if lock {
-		put(" FOR UPDATE")
-	}
 	if !q.One() {
 		var order []string
 		for _, f := range keys {
 			order = append(order, quote(f.Name)+map[bool]string{true: " DESC"}[q.Kind == "last"])
 		}
-		put(" ORDER BY " + strings.Join(order, ",") + " LIMIT ")
-		// list は、上限を超えていないかを知るために、1 行多く読む。
-		g.p("  rt_put_i32(limit%s)", map[bool]string{true: " + 1"}[q.Kind == "list"])
+		put(" ORDER BY " + strings.Join(order, ","))
+		if q.In == nil { // get_all は、リストの長さより多くならない
+			put(" LIMIT ")
+			// list は、上限を超えていないかを知るために、1 行多く読む。
+			g.p("  rt_put_i32(limit%s)", map[bool]string{true: " + 1"}[q.Kind == "list"])
+		}
+	}
+	if lock {
+		put(" FOR UPDATE")
 	}
 	g.p("}")
 
@@ -238,8 +267,7 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	if q.One() {
 		g.p("fn rt_take_%s(%s) -> %s {", name, with(params, "missing: str"), t.Name)
 		if lock && byKey {
-			g.p("  let have = rt_find_%s(%s)", t.Name, with(args))
-			g.p("  if have != 0 { return at(have) }")
+			g.p("  if !rt_lock_sent() { return at(rt_find_%s(%s)) }", t.Name, with(args))
 		}
 		g.p("  rt_db_query()")
 		g.p("  if !rt_db_row() { rt_db_missing(missing) }")
@@ -248,17 +276,14 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		fill("  ")
 		g.p("  rt_db_last()")
 		if lock {
-			if !byKey {
-				g.p("  let have = rt_find_%s(%s)", t.Name, list(keys, "v."))
-				g.p("  if have != 0 { return at(have) }")
-			}
+			g.p("  let have = rt_find_%s(%s)", t.Name, list(keys, "v."))
+			g.p("  if have != 0 { return at(have) }")
 			g.p("  copy(p + %d, p, %d)", size, size)
 			g.p("  rt_db_track(%d, p)", id)
 		}
 		g.p("  return v")
 		g.p("}")
 		g.p("fn rt_%s(%s) -> %s {", name, with(params, "missing: str"), t.Name)
-		g.p("  rt_db_save()") // 変更した行を、読み直しても正しく見えるようにする
 		g.p("  rt_ask_%s(%s)", name, with(args))
 		g.p("  return rt_take_%s(%s)", name, with(args, "missing"))
 		g.p("}")
@@ -270,9 +295,16 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	g.p("  let mut n = 0")
 	g.p("  while rt_db_row() {")
 	g.p("    if n == limit { panic(\"%s.%s の行数が、リストの上限を超えました\") }", t.Name, q.Kind)
-	g.p("    let p = alloc(%d)", size)
+	g.p("    let mut p = alloc(%d)", map[bool]int{false: size, true: size * 2}[lock])
 	g.p("    let mut v = rt_row_%s(p)", t.Name)
 	fill("    ")
+	if lock {
+		g.p("    let have = rt_find_%s(%s)", t.Name, list(keys, "v."))
+		g.p("    if have != 0 { p = have } else {")
+		g.p("      copy(p + %d, p, %d)", size, size)
+		g.p("      rt_db_track(%d, p)", id)
+		g.p("    }")
+	}
 	g.p("    n = n + 1")
 	g.p("    store64(dst + n * 8, p)")
 	g.p("  }")
@@ -280,7 +312,6 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	g.p("  return dst")
 	g.p("}")
 	g.p("fn rt_%s(%s) -> i64 {", name, with(params, "dst: i64", "limit: i64"))
-	g.p("  rt_db_save()")
 	g.p("  rt_ask_%s(%s)", name, with(args, "limit"))
 	g.p("  return rt_take_%s(%s)", name, with(args, "dst", "limit"))
 	g.p("}")
@@ -359,6 +390,10 @@ func (g *generator) table(id int, t *syntax.Table) {
 			}
 		}
 	}
+	lockOr := g.used[t.Name]["lock_or"] != 0
+	if lockOr && g.used[t.Name]["lock"]>>t.Keys&1 == 0 {
+		queries = append(queries, t.Query("lock", t.Keys))
+	}
 	sort.Slice(queries, func(i, j int) bool { return queries[i].Func < queries[j].Func })
 	for _, q := range queries {
 		g.query(id, t, q)
@@ -382,6 +417,30 @@ func (g *generator) table(id int, t *syntax.Table) {
 		g.p("  rt_sql_next(\"\")")
 		put("  ", "DELETE FROM "+quote(t.Name))
 		where("  ", keys[:n], "k_")
+		g.p("}")
+	}
+
+	// lock_or は、行がなければ作ってから、確保して読む。INSERT と SELECT を続けて送るので、1 往復で済む。
+	// 行があったときの「UPDATE key=key」は、何も変えずに行を確保する。
+	if lockOr {
+		g.p("fn rt_ask_lock_or_%s(v: %s) {", t.Name, t.Name)
+		g.p("  if rt_find_%s(%s) == 0 {", t.Name, list(keys, "v."))
+		g.p("    rt_sql_next(\"\")")
+		put("    ", "INSERT INTO "+quote(t.Name)+" ("+names+") VALUES (")
+		for i, f := range t.Fields {
+			if i > 0 {
+				put("    ", ",")
+			}
+			value("    ", f, "v."+f.Name)
+		}
+		put("    ", fmt.Sprintf(") ON DUPLICATE KEY UPDATE %[1]s=%[1]s", quote(keys[0].Name)))
+		g.p("  }")
+		g.p("  rt_ask_lock_%s(%s)", t.Name, list(keys, "v."))
+		g.p("}")
+		g.p("fn rt_take_lock_or_%[1]s(v: %[1]s, duplicate: str) -> %[1]s { return rt_take_lock_%[1]s(%[2]s, duplicate) }", t.Name, list(keys, "v."))
+		g.p("fn rt_lock_or_%[1]s(v: %[1]s, duplicate: str) -> %[1]s {", t.Name)
+		g.p("  rt_ask_lock_or_%s(v)", t.Name)
+		g.p("  return rt_take_lock_or_%s(v, duplicate)", t.Name)
 		g.p("}")
 	}
 

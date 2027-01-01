@@ -35,7 +35,7 @@ api /follow (id: i64) -> { second: Player } {
   let second = Player.get(first.next) else fail NoSecond
   return { second }
 }
-// 同じ行を 2 回確保しても、別のテーブルと混ぜても、変更は全部残る。
+// 同じ行を 2 回確保しても、別のテーブルと混ぜても、1 往復にまとまり、変更は全部残る。
 api /locks (a: i64, b: i64) -> { a: i32, b: i32, count: i32 } {
   let mut x = Player.lock(a) else fail NoFirst
   let mut item = Item.lock(a, 1) else fail NoItem
@@ -44,16 +44,15 @@ api /locks (a: i64, b: i64) -> { a: i32, b: i32, count: i32 } {
   x.gems = x.gems + 1
   y.gems = y.gems + 10
   item.count = item.count + 100
-  let after = Player.get(a) else fail NoFirst
-  let other = Item.get(a, 1) else fail NoItem
-  require after.gems == x.gems && seen.gems <= x.gems else fail Broken
-  return { a: x.gems, b: y.gems, count: other.count }
+  require seen.gems < x.gems else fail Broken
+  return { a: x.gems, b: y.gems, count: item.count }
 }
-// 書いた直後に、まとめて読む。
-api /write (id: i64, n: i32) -> { one: Item, all: [Item; ..100], marks: [Mark; ..3] } {
+api /write (id: i64, n: i32) {
   for i in 0..n {
     Item.add({ player_id: id, item_id: i / 2, count: 1 })
   }
+}
+api /read (id: i64) -> { one: Item, all: [Item; ..100], marks: [Mark; ..3] } {
   let one = Item.get(id, 0) else fail Broken
   let all: [Item; ..100] = Item.list(id)
   let marks: [Mark; ..3] = Mark.list(id)
@@ -151,11 +150,13 @@ func TestBatch(t *testing.T) {
 	if now := db.sql(t, "SELECT id FROM information_schema.processlist WHERE db = '"+db.name+"' AND user = 'zuno'"); now != connection {
 		t.Errorf("途中で接続が切れました: %s -> %s", connection, now)
 	}
-	check("/write", `{"id":50,"n":3}`, 200, `{"one":{"player_id":"50","item_id":0,"count":2},"all":[{"player_id":"50","item_id":0,"count":2},{"player_id":"50","item_id":1,"count":1}],"marks":[{"id":"50"}]}`)
-	check("/write", `{"id":60,"n":1}`, 200, `{"one":{"player_id":"60","item_id":0,"count":1},"all":[{"player_id":"60","item_id":0,"count":1}],"marks":[]}`)
+	check("/write", `{"id":50,"n":3}`, 200, `{}`)
+	check("/read", `{"id":50}`, 200, `{"one":{"player_id":"50","item_id":0,"count":2},"all":[{"player_id":"50","item_id":0,"count":2},{"player_id":"50","item_id":1,"count":1}],"marks":[{"id":"50"}]}`)
+	check("/write", `{"id":60,"n":1}`, 200, `{}`)
+	check("/read", `{"id":60}`, 200, `{"one":{"player_id":"60","item_id":0,"count":1},"all":[{"player_id":"60","item_id":0,"count":1}],"marks":[]}`)
 	// 1 つの文にまとめる行数の上限を越える。
-	check("/write", `{"id":70,"n":5000}`, 500, `{"error":"Internal"}`)
-	if got := db.sql(t, "SELECT COUNT(*) FROM Item WHERE player_id = 70"); got != "0" && got != "2500" {
+	check("/write", `{"id":70,"n":5000}`, 200, `{}`)
+	if got := db.sql(t, "SELECT CONCAT(COUNT(*), ' ', SUM(count)) FROM Item WHERE player_id = 70"); got != "2500 5000" {
 		t.Errorf("5000 件の add: %s", got)
 	}
 }

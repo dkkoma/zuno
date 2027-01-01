@@ -68,13 +68,16 @@ func (c *checker) keep(x *syntax.Expr, mut bool) (owned bool, err error) {
 		if call.Table.Master {
 			return false, syntax.Errorf(call.Pos, "master のデータは変更できません")
 		}
-		return false, syntax.Errorf(call.Pos, "get と list で読んだ行は、変更しても保存されません。変更するなら lock で読みます")
+		return false, syntax.Errorf(call.Pos, "get と list で読んだ行は、変更しても保存されません。変更するなら lock か lock_all で読みます")
 	}
 	if !shared {
 		return true, nil
 	}
 	if mut && c.isRow(typ) {
 		return false, syntax.Errorf((*x).Position(), "行の写しは、変更しても保存されません。lock した変数のほうを変更します")
+	}
+	if mut && typ.Elem != nil && c.isRow(typ.Elem) {
+		return false, syntax.Errorf((*x).Position(), "行のリストの写しは、変更しても保存されません。lock_all した変数のほうを変更します")
 	}
 	// 元が変更できない変数なら、変更しない変数同士で共有しても困らない。
 	if mut || local != nil && local.Mut {

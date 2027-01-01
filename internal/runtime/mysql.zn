@@ -503,9 +503,24 @@ fn rt_sql_space() {
 // 途中で先に送ってしまうと、まだ受け取る番でない結果が届くので、ここで空きを作っておく。
 fn rt_db_group() {
   let mut w = rt_w
-  rt_db_save()
   rt_sql_space()
   w.grouped = true
+}
+
+// lock を頼むとき、もう確保している行なら SQL を送らない。送ったかどうかを、頼んだ順に覚えておき、
+// 結果を受け取るときに、同じ順に取り出す。
+fn rt_lock_asked(sent: i64) {
+  let mut w = rt_w
+  w.locks = w.locks | shift_left(sent, w.lock_count)
+  w.lock_count = w.lock_count + 1
+}
+
+fn rt_lock_sent() -> bool {
+  let mut w = rt_w
+  let sent = w.locks & 1
+  w.locks = shift_right(w.locks, 1)
+  w.lock_count = w.lock_count - 1
+  return sent != 0
 }
 
 fn rt_sql_i64(v: i64) { rt_put_i32(v) }
@@ -739,6 +754,8 @@ fn rt_db_start(tx: bool, once: bool) {
   w.tx = tx
   w.once = once
   w.grouped = false
+  w.locks = 0
+  w.lock_count = 0
   w.unread = 0
   rt_sql_reset()
   if !once { return }

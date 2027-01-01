@@ -63,25 +63,24 @@ api /player (id: i64) -> { player: Player, items: [PlayerItem; ..3] } {
 }
 api /rename (id: i64, name: str, vip: bool, total: i64) -> { player: Player } {
   let mut p = Player.lock(id) else fail NoPlayer
+  let mut same = Player.lock(id) else fail NoPlayer
   p.name = name
   p.vip = vip
-  let mut same = Player.lock(id) else fail NoPlayer
   same.total = total
-  let after = Player.get(id) else fail NoPlayer
-  require p.total == total && after.total == total && after.name == name else fail Broken
-  spend(id, 1)
+  require p.total == total && same.name == name else fail Broken
+  spend(same, 1)
   require p.gems == same.gems else fail Broken
   return { player: p }
 }
-fn spend(id: i64, gems: i32) {
-  let mut p = Player.lock(id) else fail NoPlayer
+fn spend(mut p: Player, gems: i32) {
   require p.gems >= gems else fail NotEnoughGems
   p.gems = p.gems - gems
 }
 api /items/add (id: i64, item_id: i32, count: i32) -> { now: i32 } {
+  let mut now = count
+  for item in PlayerItem.get_all(id, [item_id]) { now = now + item.count }
   PlayerItem.add({ player_id: id, item_id, count })
-  let item = PlayerItem.get(id, item_id) else fail Broken
-  return { now: item.count }
+  return { now }
 }
 api /items/many (id: i64, n: i32, ok: bool) {
   for i in 0..n {
@@ -100,20 +99,24 @@ api /items/clash (id: i64) {
 }
 api /note (title: str, body: str) -> { title: str, body: str } {
   Note.insert({ title, body }) else fail Exists
+  return { title, body }
+}
+api /note/read (title: str) -> { title: str, body: str } {
   let n = Note.get(title) else fail Broken
   return { title: n.title, body: n.body }
 }
 api /buy (item_id: i32) -> { gems: i32 } auth id idempotent {
-  spend(id, 3)
+  let mut p = Player.lock(id) else fail NoPlayer
+  spend(p, 3)
   PlayerItem.add({ player_id: id, item_id, count: 1 })
   log Bought { item_id }
-  let p = Player.lock(id) else fail NoPlayer
   return { gems: p.gems }
 }
 api /give (to: i64, gems: i32) auth id idempotent {
-  spend(id, gems)
-  let mut p = Player.lock(to) else fail NoPlayer
-  p.gems = p.gems + gems
+  let mut me = Player.lock(id) else fail NoPlayer
+  let mut other = Player.lock(to) else fail NoPlayer
+  spend(me, gems)
+  other.gems = other.gems + gems
 }
 api /hello (size: i32) -> { s: str } auth id idempotent {
   let mut s = "あいうえお"
@@ -288,10 +291,15 @@ func TestDB(t *testing.T) {
 		{"行は解放されている", "/rename", `{"id":1,"name":"a","vip":false,"total":0}`, 200, `{"player":{"id":"1","name":"a","gems":999998,"vip":false,"total":"0"}}`},
 		{"lock した行に add", "/items/clash", `{"id":1}`, 500, internal},
 		{"長い文字列", "/note", `{"title":"a","body":"` + long + `"}`, 200, `{"title":"a","body":"` + long + `"}`},
-		{"大文字は別のキー", "/note", `{"title":"A","body":""}`, 200, `{"title":"A","body":""}`},
-		{"末尾の空白も別のキー", "/note", `{"title":"a ","body":""}`, 200, `{"title":"a ","body":""}`},
-		{"濁点も別のキー", "/note", `{"title":"が","body":""}`, 200, `{"title":"が","body":""}`},
-		{"濁点なし", "/note", `{"title":"か","body":""}`, 200, `{"title":"か","body":""}`},
+		{"長い文字列を読む", "/note/read", `{"title":"a"}`, 200, `{"title":"a","body":"` + long + `"}`},
+		{"大文字は別のキー", "/note", `{"title":"A","body":"A!"}`, 200, `{"title":"A","body":"A!"}`},
+		{"末尾の空白も別のキー", "/note", `{"title":"a ","body":"a !"}`, 200, `{"title":"a ","body":"a !"}`},
+		{"濁点も別のキー", "/note", `{"title":"が","body":"が!"}`, 200, `{"title":"が","body":"が!"}`},
+		{"濁点なし", "/note", `{"title":"か","body":"か!"}`, 200, `{"title":"か","body":"か!"}`},
+		{"読む A", "/note/read", `{"title":"A"}`, 200, `{"title":"A","body":"A!"}`},
+		{"読む a ", "/note/read", `{"title":"a "}`, 200, `{"title":"a ","body":"a !"}`},
+		{"読む が", "/note/read", `{"title":"が"}`, 200, `{"title":"が","body":"が!"}`},
+		{"読む か", "/note/read", `{"title":"か"}`, 200, `{"title":"か","body":"か!"}`},
 		{"文字列の重複", "/note", `{"title":"a","body":""}`, 422, `{"error":"Exists"}`},
 		{"DB を使わない", "/add", `{"a":1,"b":2}`, 200, `{"sum":"3"}`},
 		{"不正な本文", "/player", `{"id":`, 400, `{"error":"BadRequest"}`},
