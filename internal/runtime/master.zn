@@ -1,0 +1,239 @@
+// マスターデータ。ガチャの中身やアイテムの一覧のような、読むだけのデータ。
+//
+// JSON のファイルを起動時に全部読み、形と参照を確かめてから使う。動いている間も
+// 5 秒ごとにファイルを調べ、変わっていたら新しい版を別の場所に読み込んで、丸ごと
+// 切り替える。新しい版が壊れていれば、今の版を使い続ける。
+// 処理の途中だったリクエストは、始めたときの版を最後まで使う。
+//
+// 1 つの版の場所: [版の情報 4096][ファイルの中身][行の並び]
+
+const RT_SYS_OPEN = 2
+const RT_SYS_FSTAT = 5
+const RT_STEP_MASTER = -4
+const RT_MASTER_SPACE = 4294967296 // 予約する番地の広さ。使わなかった分は返す
+const RT_MASTER_MS = 5000
+
+// 版の情報: [大きさ][次に片付ける版][版の名前 16 文字][master ごとの行の並びの場所]...
+const RT_MASTER_NAME = 16
+const RT_MASTER_LISTS = 32
+
+global rt_master: i64         // 使う版。master がなければ 0
+global rt_master_old: i64     // 使い終わるのを待っている版の並び
+global rt_master_checked: i64 // 最後にファイルを調べた時刻
+global rt_master_stat: i64    // 最後に読んだときの、ファイルの大きさや更新時刻
+global rt_master_new: i64     // 読み込んでいる版
+global rt_master_rows: i64    // 行を数え終わるまで、仮に並べておく場所
+global rt_master_table: str   // 読み込んでいる master の名前
+global rt_master_problem: str
+global rt_strict: bool        // 知らない項目もエラーにするか
+
+fn rt_master_path() -> str { return rt_env("MASTER_FILE") }
+
+fn rt_master_init() {
+  rt_master_stat = alloc(40)
+  rt_master_rows = rt_must(rt_mmap(524288 + 8) - 1, "mmap") + 1
+  if rt_master_path() == "" { rt_must(-2, "環境変数 MASTER_FILE に、マスターデータの JSON ファイルの場所を入れてください") }
+  rt_master_reload()
+  if rt_master == 0 { syscall(RT_SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0) }
+}
+
+// 問題の説明を残して、読み込みをやめる。
+fn rt_master_fail(problem: str) {
+  rt_master_problem = problem
+  throw("BadMaster")
+}
+
+// ファイルを読む。失敗したら説明を書いて、今の版のままにする。
+fn rt_master_reload() {
+  let base = rt_arena_base
+  let used = rt_arena
+  let end = rt_arena_end
+  rt_master_problem = ""
+  rt_master_table = ""
+  rt_master_new = 0
+  rt_js = 0
+  rt_strict = true
+  let failed = try_call(RT_STEP_MASTER)
+  rt_strict = false
+  let p = rt_master_new
+  let stop = rt_arena
+  rt_arena_base = base
+  rt_arena_end = end
+  if p != 0 { rt_arena = used }
+  // 問題の説明は、p があればその中に、なければ今の場所に続けて書かれている。
+  if failed {
+    let mut text = "マスターデータを読み込めません: " + rt_master_path()
+    if rt_js != 0 { text = text + ":" + to_str(rt_master_line(p + 4096)) }
+    if rt_master_table.len > 0 { text = text + ": " + rt_master_table }
+    if rt_master_problem.len > 0 { text = text + ": " + rt_master_problem } else { text = text + ": JSON の形が正しくないか、型が違います" }
+    if rt_master != 0 { text = text + "。前の版を使い続けます" }
+    rt_write(2, text + "\n")
+    if p != 0 { rt_munmap(p, RT_MASTER_SPACE) }
+    rt_arena = used
+    return
+  }
+  // 使わなかった番地を返す。
+  let size = (stop - p + 4095) / 4096 * 4096
+  rt_munmap(p + size, RT_MASTER_SPACE - size)
+  store64(p, size)
+  if rt_master != 0 {
+    store64(rt_master + 8, rt_master_old)
+    rt_master_old = rt_master
+    rt_write(2, "マスターデータを " + make_str(p + RT_MASTER_NAME, 16) + " に切り替えました\n")
+    rt_arena = used
+  }
+  rt_master = p
+}
+
+// 今読んでいる場所が、ファイルの何行目か。
+fn rt_master_line(start: i64) -> i64 {
+  let mut line = 1
+  let mut p = start
+  while p < rt_js && p < rt_js_end {
+    if load8(p) == '\n' { line = line + 1 }
+    p = p + 1
+  }
+  return line
+}
+
+// 読み込みの本体。rt_step から、中断できる形で呼ばれる。
+fn rt_master_read_file() {
+  let path = rt_master_path() // 環境変数の文字列は 0 で終わっている
+  let fd = syscall(RT_SYS_OPEN, str_ptr(path), 0x80000, 0, 0, 0, 0)
+  if fd < 0 { rt_master_fail("ファイルを開けません (errno " + to_str(-fd) + ")") }
+  rt_master_stat_of(fd, rt_master_stat)
+  let size = load64(rt_master_stat)
+  // PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE
+  let p = syscall(RT_SYS_MMAP, 0, RT_MASTER_SPACE, 3, 0x4022, -1, 0)
+  if p < 0 && p > -4096 || size > RT_MASTER_SPACE / 4 {
+    syscall(RT_SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    rt_master_fail("メモリが足りません")
+  }
+  rt_master_new = p
+  let text = p + 4096
+  let mut n = 0
+  while n < size {
+    let k = syscall(RT_SYS_READ, fd, text + n, size - n, 0, 0, 0)
+    if k == 0 || k < 0 && k != -RT_EINTR { break }
+    if k > 0 { n = n + k }
+  }
+  syscall(RT_SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+  if n != size { rt_master_fail("ファイルを最後まで読めません") }
+
+  rt_arena_base = text + (size + 64) / 64 * 64 + 64
+  rt_arena = rt_arena_base
+  rt_arena_end = p + RT_MASTER_SPACE
+  rt_sha_finish(rt_sha_init, 0, text, size, rt_scratch)
+  rt_put_hex64(p + RT_MASTER_NAME, load64(rt_scratch))
+
+  rt_js = text
+  rt_js_end = text + size
+  store8(rt_js_end, 0)
+  rt_master_parse(p)
+  rt_js = 0 // ここから先の問題は、行の番号では表せない
+  rt_master_index(p)
+}
+
+// ファイルの [大きさ][更新時刻の秒][ナノ秒][番号] を dst に書く。開けなければ 0 にする。
+fn rt_master_stat_of(fd: i64, dst: i64) {
+  let s = alloc(144)
+  rt_z_fill(s, 0, 144)
+  syscall(RT_SYS_FSTAT, fd, s, 0, 0, 0, 0)
+  store64(dst, load64(s + 48))
+  store64(dst + 8, load64(s + 88))
+  store64(dst + 16, load64(s + 96))
+  store64(dst + 24, load64(s + 8))
+}
+
+// ファイルが変わっていたら読み直す。使い終わった版も片付ける。
+fn rt_master_poll() {
+  if rt_ticks() - rt_master_checked < RT_MASTER_MS { return }
+  rt_master_checked = rt_ticks()
+  rt_master_sweep()
+  let mark = rt_arena
+  let path = rt_master_path() // 環境変数の文字列は 0 で終わっている
+  let fd = syscall(RT_SYS_OPEN, str_ptr(path), 0x80000, 0, 0, 0, 0)
+  if fd >= 0 { // 置き換えの途中で、一瞬なくなることがある
+    let s = alloc(32)
+    rt_master_stat_of(fd, s)
+    syscall(RT_SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    if make_str(s, 32) != make_str(rt_master_stat, 32) { rt_master_reload() }
+  }
+  rt_arena = mark
+}
+
+// 誰も使っていない古い版のメモリを返す。
+fn rt_master_sweep() {
+  let mut p = rt_master_old
+  rt_master_old = 0
+  while p != 0 {
+    let next = load64(p + 8)
+    let mut used = false
+    let mut i = 0
+    while i < rt_worker_count {
+      let w = rt_worker(rt_workers + i * RT_WORKER_SIZE)
+      if w.running && w.master == p { used = true }
+      i = i + 1
+    }
+    if used {
+      store64(p + 8, rt_master_old)
+      rt_master_old = p
+    } else {
+      rt_munmap(p, load64(p))
+    }
+    p = next
+  }
+}
+
+// ---- 生成したコードから使う部品 ----
+
+// 行の並びの i 番目。
+fn rt_master_row(list: i64, i: i64) -> i64 { return load64(list + 8 + i * 8) }
+
+// 仮に並べた n 行を、ちょうどの大きさの場所に移す。
+fn rt_master_keep(slot: i64, n: i64) {
+  let p = alloc(8 + n * 8)
+  store64(p, n)
+  copy(p + 8, rt_master_rows, n * 8)
+  store64(rt_master_new + RT_MASTER_LISTS + slot * 8, p)
+}
+
+fn rt_master_add(n: i64, row: i64) {
+  if n == 65536 { rt_master_fail("行が 65536 個を超えました") }
+  store64(rt_master_rows + n * 8, row)
+}
+
+// list の from 番目から to 番目の前までを、新しいリストにする。
+fn rt_master_slice(list: i64, from: i64, to: i64) -> i64 {
+  let p = alloc(8 + (to - from) * 8)
+  store64(p, to - from)
+  copy(p + 8, list + 8 + from * 8, (to - from) * 8)
+  return p
+}
+
+fn rt_str_less(a: str, b: str) -> bool {
+  let mut i = 0
+  while i < a.len && i < b.len {
+    if a[i] != b[i] { return a[i] < b[i] }
+    i = i + 1
+  }
+  return a.len < b.len
+}
+
+// JSON で、知らない項目に当たった。
+fn rt_json_unknown(key: str) { if rt_strict { rt_master_fail("知らない項目 \"" + key + "\" があります") } }
+
+// JSON で、項目が足りない。
+fn rt_json_missing() {
+  if rt_strict { rt_master_fail("足りない項目があります") }
+  throw("BadRequest")
+}
+
+// JSON の値が、決められた範囲を外れている。
+fn rt_json_out_of_range() {
+  if rt_strict { rt_master_fail("値が、決められた範囲か文字数を外れています") }
+  throw("BadRequest")
+}
+
+// 動いているマスターデータの版。中身が同じなら同じ名前になる。
+fn master_version() -> str { return make_str(rt_master + RT_MASTER_NAME, 16) }

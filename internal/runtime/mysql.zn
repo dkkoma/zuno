@@ -1,0 +1,918 @@
+// MySQL との通信。作業場所 (worker.zn) の上で動く。
+//
+// やり取りは「パケット」の単位で、形は [長さ 3][通し番号 1][中身]。
+// 1 往復するたびに待ち時間がかかるので、SQL は 1 つずつ送らずに溜めておき、
+// 読む必要ができたときか、最後の COMMIT のときに、; でつないでまとめて送る。
+// MySQL は途中の文が失敗すると残りを実行しないので、COMMIT だけが実行されることはない。
+//
+// 値は全て、数字か 16 進の文字列 (X'e589a3') の形で SQL に入れる。プレイヤーが
+// どんな文字列を送っても SQL の一部として解釈されることがない。
+
+const RT_SYS_CONNECT = 42
+const RT_SYS_GETSOCKOPT = 55
+const RT_EINPROGRESS = 115
+
+const RT_ONCE_MARK = -1    // 冪等キーを登録する文の印
+const RT_LIMIT_MARK = 0x100000000 // 名前の長さに混ぜて、値の範囲を外れたときの名前だと表す印
+const RT_SQL_LOW = 1150000 // 残りがこれより少なければ先に送る。最大のレスポンスとログを 16 進にした分より大きい
+
+global rt_mysql_addr: i64 // 接続先。OS に渡す形
+global rt_mysql_addr_len: i64
+global rt_mysql_unix: bool
+global rt_mysql_user: str
+global rt_mysql_password: str
+global rt_mysql_database: str
+global rt_row: i64        // 読んでいる行の、次の項目の場所
+global rt_packet_len: i64
+global rt_db_complained: i64 // 接続できないことを最後に知らせた時刻
+
+// ---- 起動 ----
+
+fn rt_db_config_error(name: str) {
+  rt_must(-22, "環境変数 " + name + " が正しくありません。MYSQL_HOST (IP アドレス:番号 か、/ で始まるソケットの場所)、MYSQL_USER、MYSQL_PASSWORD、MYSQL_DATABASE を指定してください")
+}
+
+// 環境変数から接続先を読む。まだ接続はしない。
+fn rt_db_init() -> i64 {
+  rt_mysql_user = rt_env("MYSQL_USER")
+  rt_mysql_password = rt_env("MYSQL_PASSWORD")
+  rt_mysql_database = rt_env("MYSQL_DATABASE")
+  if rt_mysql_user.len == 0 || rt_mysql_user.len > 255 { rt_db_config_error("MYSQL_USER") }
+  if rt_mysql_password.len > 200 { rt_db_config_error("MYSQL_PASSWORD") }
+  if rt_mysql_database.len == 0 || rt_mysql_database.len > 255 { rt_db_config_error("MYSQL_DATABASE") }
+  let host = rt_env("MYSQL_HOST")
+  if host.len == 0 { rt_db_config_error("MYSQL_HOST") }
+  rt_mysql_addr = alloc(128)
+  rt_mysql_addr_len = 16
+  let mut i = 0
+  while i < 128 {
+    store64(rt_mysql_addr + i, 0)
+    i = i + 8
+  }
+  if host[0] == '/' {
+    if host.len > 107 { rt_db_config_error("MYSQL_HOST") }
+    rt_mysql_unix = true
+    store16(rt_mysql_addr, 1) // AF_UNIX
+    copy(rt_mysql_addr + 2, str_ptr(host), host.len)
+    rt_mysql_addr_len = 110
+  } else {
+    rt_parse_ip(host)
+  }
+  let text = rt_env("MYSQL_CONNECTIONS")
+  if text.len == 0 { return 16 }
+  let count = rt_length(str_ptr(text), str_ptr(text) + text.len)
+  if count < 1 || count > 1000 { rt_must(-22, "環境変数 MYSQL_CONNECTIONS は 1 から 1000 までです") }
+  return count
+}
+
+// 127.0.0.1 か 127.0.0.1:3306 を読む。
+fn rt_parse_ip(host: str) {
+  let mut part = 0
+  let mut value = 0
+  let mut digits = 0
+  let mut port = 3306
+  let mut i = 0
+  while i <= host.len {
+    let mut c = 0
+    if i < host.len { c = host[i] }
+    if rt_is_digit(c) {
+      value = value * 10 + c - '0'
+      digits = digits + 1
+      if digits > 5 { rt_db_config_error("MYSQL_HOST") }
+    } else {
+      if digits == 0 || part < 4 && value > 255 { rt_db_config_error("MYSQL_HOST") }
+      if part < 4 { store8(rt_mysql_addr + 4 + part, value) } else { port = value }
+      part = part + 1
+      let expected = c == '.' && part < 4 || c == ':' && part == 4 || c == 0 && i == host.len && part >= 4
+      if !expected { rt_db_config_error("MYSQL_HOST") }
+      value = 0
+      digits = 0
+    }
+    i = i + 1
+  }
+  if port < 1 || port > 65535 { rt_db_config_error("MYSQL_HOST") }
+  store16(rt_mysql_addr, 2) // AF_INET
+  store8(rt_mysql_addr + 2, port >> 8)
+  store8(rt_mysql_addr + 3, port & 255)
+}
+
+// ---- 失敗 ----
+
+fn rt_db_close() {
+  let mut w = rt_w
+  rt_db_close_of(w)
+}
+
+fn rt_db_close_of(mut w: RtWorker) {
+  if w.db >= 0 {
+    let mut c = rt_conn(w.db)
+    c.db = 0
+    syscall(RT_SYS_CLOSE, w.db, 0, 0, 0, 0, 0)
+    w.db = -1
+  }
+  w.pending = false
+}
+
+// 接続が切れたか、時間切れ。COMMIT を送った後なら、成功したかどうかは分からない。
+// idempotent なら、それでもやり直せる。前回が成功していれば、冪等キーの重複で分かるため。
+fn rt_db_lost() {
+  let mut w = rt_w
+  rt_db_close()
+  rt_status = 503
+  if w.committing && (!w.once || w.timed_out) { throw("ResultUnknown") }
+  if !w.timed_out { w.retry = true }
+  throw("Unavailable")
+}
+
+// 接続できない。同じ知らせで埋まらないように、1 秒に 1 回だけ書く。
+fn rt_db_down(reason: str) {
+  rt_db_close()
+  if rt_db_complained == 0 || rt_ticks() - rt_db_complained >= 1000 {
+    rt_db_complained = rt_ticks()
+    rt_write(2, "MySQL に接続できません: " + reason + "\n")
+  }
+  rt_status = 503
+  throw("Unavailable")
+}
+
+// 届いたエラーの説明。形は [255][番号 2][#][状態 5][説明]
+fn rt_db_message(p: i64) -> str {
+  let mut skip = 3
+  if rt_packet_len >= 9 && load8(p + 3) == '#' { skip = 9 }
+  return make_str(p + skip, rt_packet_len - skip) + " (" + to_str(load16(p + 1)) + ")"
+}
+
+// SQL の文が失敗した。mark は、その文の印の場所。
+fn rt_db_failed(p: i64, mark: i64) {
+  let mut w = rt_w
+  w.committing = false // エラーが返ったので、COMMIT されていないことが分かった
+  let code = load16(p + 1)
+  rt_status = 503
+  if code == 1213 { // デッドロック。MySQL がこちらの変更を取り消した
+    w.retry = true
+    throw("Unavailable")
+  }
+  if code == 1205 { throw("Unavailable") } // 他の人が行を長く使っている
+  if code == 1062 { // キーが重複した
+    if load64(mark) == RT_ONCE_MARK {
+      w.replay = true
+      throw("Unavailable")
+    }
+    if load64(mark + 8) > 0 && load64(mark + 8) < RT_LIMIT_MARK {
+      rt_status = 422
+      fail_with(make_str(load64(mark), load64(mark + 8)))
+    }
+  }
+  if (code == 3819 || code == 1264 || code == 1690) && load64(mark + 8) > RT_LIMIT_MARK { // 値の範囲を外れた
+    rt_status = 422
+    fail_with(make_str(load64(mark), load64(mark + 8) - RT_LIMIT_MARK))
+  }
+  rt_write(2, "MySQL のエラー: " + rt_db_message(p) + "\n")
+  // 停止中か、書き込めないサーバーにつながっている。つなぎ直せば直るかもしれない。
+  if code == 1053 || code == 1290 || code == 1792 || code == 1836 || code == 3100 {
+    rt_db_close()
+    throw("Unavailable")
+  }
+  rt_status = 500
+  fail_with("")
+}
+
+// ---- 送受信 ----
+
+fn rt_db_wait() {
+  let mut w = rt_w
+  w.waiting = true
+  w.deadline = rt_ticks() + RT_DB_MS
+  rt_pause()
+  if w.timed_out { rt_db_lost() }
+}
+
+fn rt_db_write(start: i64, size: i64) {
+  let w = rt_w
+  let mut done = 0
+  while done < size {
+    let n = syscall(RT_SYS_SENDTO, w.db, start + done, size - done, 0x4000, 0, 0)
+    if n > 0 {
+      done = done + n
+    } else if n == -RT_EAGAIN {
+      rt_epoll_set(RT_EPOLL_MOD, w.db, RT_EPOLLOUT)
+      rt_db_wait()
+      rt_epoll_set(RT_EPOLL_MOD, w.db, RT_EPOLLIN)
+    } else if n != -RT_EINTR {
+      rt_db_lost()
+    }
+  }
+}
+
+// パケットを 1 つ読み、中身の場所を返す。長さは rt_packet_len に入る。
+// 場所は、次のパケットを読むまで有効。
+fn rt_db_packet() -> i64 {
+  let mut w = rt_w
+  let base = rt_w_address() + RT_W_RX
+  while true {
+    let have = w.rx_end - w.rx_pos
+    let mut need = 4
+    if have >= 4 {
+      need = 4 + (load32(w.rx_pos) & 0xffffff)
+      if need > RT_RX_SIZE {
+        rt_write(2, "MySQL から届いた行が大きすぎます\n")
+        rt_db_close()
+        fail_with("")
+      }
+      if have >= need {
+        let p = w.rx_pos + 4
+        w.seq = load8(p - 1)
+        w.rx_pos = p + need - 4
+        rt_packet_len = need - 4
+        return p
+      }
+    }
+    if have == 0 {
+      w.rx_pos = base
+      w.rx_end = base
+    } else if w.rx_pos + need > base + RT_RX_SIZE || w.rx_end == base + RT_RX_SIZE {
+      copy(base, w.rx_pos, have) // 前に詰める
+      w.rx_pos = base
+      w.rx_end = base + have
+    }
+    let n = syscall(RT_SYS_READ, w.db, w.rx_end, base + RT_RX_SIZE - w.rx_end, 0, 0, 0)
+    if n > 0 {
+      w.rx_end = w.rx_end + n
+    } else if n == -RT_EAGAIN {
+      rt_db_wait()
+    } else if n != -RT_EINTR {
+      rt_db_lost()
+    }
+  }
+}
+
+// ---- 接続 ----
+
+fn rt_db_connect() {
+  let mut w = rt_w
+  let mut family = 2
+  if rt_mysql_unix { family = 1 }
+  let fd = syscall(RT_SYS_SOCKET, family, 0x80801, 0, 0, 0, 0)
+  if fd < 0 { rt_db_down("socket " + to_str(-fd)) }
+  w.db = fd
+  w.pending = true
+  w.rx_pos = 0
+  w.rx_end = 0
+  if fd >= RT_MAX_FD { rt_db_down("接続が多すぎます") }
+  let mut c = rt_conn(fd)
+  c.db = rt_w_address()
+  let result = syscall(RT_SYS_CONNECT, fd, rt_mysql_addr, rt_mysql_addr_len, 0, 0, 0)
+  if result < 0 && result != -RT_EINPROGRESS { rt_db_down("connect " + to_str(-result)) }
+  rt_epoll_set(RT_EPOLL_ADD, fd, RT_EPOLLOUT)
+  if result < 0 {
+    rt_db_wait()
+    store32(rt_scratch, 0)
+    store32(rt_scratch + 8, 4)
+    syscall(RT_SYS_GETSOCKOPT, fd, 1, 4, rt_scratch, rt_scratch + 8, 0) // SO_ERROR
+    let problem = load32(rt_scratch)
+    if problem != 0 { rt_db_down("connect " + to_str(problem)) }
+  }
+  rt_epoll_set(RT_EPOLL_MOD, fd, RT_EPOLLIN)
+  if !rt_mysql_unix {
+    store32(rt_scratch, 1)
+    syscall(RT_SYS_SETSOCKOPT, fd, 6, 1, rt_scratch, 4, 0) // TCP_NODELAY
+  }
+  rt_db_login()
+  w.pending = false
+  w.marks = 0
+  rt_sql_reset()
+  rt_sql_mark("")
+  // 長すぎる文字列などを、黙って切り詰めずにエラーにする。時刻は UTC にそろえる。
+  // READ COMMITTED にすると、MySQL がまだない行の間まで押さえることが減り、デッドロックしにくい。
+  rt_put("SET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION', time_zone='+00:00', innodb_lock_wait_timeout=5, transaction_isolation='READ-COMMITTED', autocommit=1")
+  rt_db_run()
+  w.sent = false
+}
+
+// 手で組み立てたパケットを送る。中身は SQL の場所の 4 バイト目から rt_out まで。
+fn rt_db_send_packet() {
+  let w = rt_w
+  let base = rt_w_address() + RT_W_SQL
+  store32(base, rt_out - base - 4 | ((w.seq + 1) & 255) << 24)
+  rt_db_write(base, rt_out - base)
+}
+
+fn rt_db_begin_packet() {
+  rt_out = rt_w_address() + RT_W_SQL + 4
+  rt_out_end = rt_out + RT_SQL_SIZE - 64
+}
+
+fn rt_put_zero() {
+  store8(rt_out, 0)
+  rt_out = rt_out + 1
+}
+
+fn rt_db_login() {
+  let p = rt_db_packet()
+  if load8(p) == 255 { rt_db_down(rt_db_message(p)) }
+  if load8(p) != 10 { rt_db_down("MySQL ではないようです") }
+  let end = p + rt_packet_len
+  let mut q = p + 1
+  while q < end && load8(q) != 0 { q = q + 1 } // サーバーの版
+  q = q + 5
+  if end - q < 44 { rt_db_down("挨拶が短すぎます") }
+  // 毎回変わる 20 バイトの乱数。これを混ぜて答えるので、盗み聞きした答えは使い回せない。
+  let nonce = alloc(24)
+  copy(nonce, q, 8)
+  copy(nonce + 8, q + 27, 12)
+
+  rt_db_begin_packet()
+  // PROTOCOL_41, CONNECT_WITH_DB, TRANSACTIONS, SECURE_CONNECTION, MULTI_STATEMENTS,
+  // MULTI_RESULTS, PLUGIN_AUTH, DEPRECATE_EOF, LONG_PASSWORD, LONG_FLAG, FOUND_ROWS
+  store32(rt_out, 0x10ba20f)
+  store32(rt_out + 4, 0x1000000)
+  store8(rt_out + 8, 255) // utf8mb4
+  let mut i = 9
+  while i < 32 {
+    store8(rt_out + i, 0)
+    i = i + 1
+  }
+  rt_out = rt_out + 32
+  rt_put(rt_mysql_user)
+  rt_put_zero()
+  rt_db_put_scramble(nonce, true)
+  rt_put(rt_mysql_database)
+  rt_put_zero()
+  rt_put("caching_sha2_password")
+  rt_put_zero()
+  rt_db_send_packet()
+
+  while true {
+    let r = rt_db_packet()
+    let kind = load8(r)
+    if kind == 0 { return }
+    if kind == 255 { rt_db_down(rt_db_message(r)) }
+    if kind == 254 { // 別の方法か、別の乱数でのやり直し
+      let name = "caching_sha2_password"
+      if rt_packet_len < name.len + 22 || make_str(r + 1, name.len) != name {
+        rt_db_down("このユーザーの認証方式には対応していません。caching_sha2_password にしてください")
+      }
+      copy(nonce, r + name.len + 2, 20)
+      rt_db_begin_packet()
+      rt_db_put_scramble(nonce, false)
+      rt_db_send_packet()
+    } else if kind == 1 && load8(r + 1) == 4 {
+      rt_db_full_login(nonce)
+    } else if kind != 1 || load8(r + 1) != 3 { // 3 は、確認できたという知らせ
+      rt_db_down("認証の返事を理解できません")
+    }
+  }
+}
+
+// SHA256(パスワード) XOR SHA256(SHA256(SHA256(パスワード)) + 乱数)
+// サーバーは 2 回ハッシュした値だけを持ち、パスワードそのものは送らずに確かめられる。
+fn rt_db_put_scramble(nonce: i64, with_length: bool) {
+  let mut size = 32
+  if rt_mysql_password.len == 0 { size = 0 }
+  if with_length {
+    store8(rt_out, size)
+    rt_out = rt_out + 1
+  }
+  if size == 0 { return }
+  let a = alloc(32)
+  let b = alloc(56)
+  rt_sha_finish(rt_sha_init, 0, str_ptr(rt_mysql_password), rt_mysql_password.len, a)
+  rt_sha_finish(rt_sha_init, 0, a, 32, b)
+  copy(b + 32, nonce, 20)
+  rt_sha_finish(rt_sha_init, 0, b, 52, b)
+  let mut i = 0
+  while i < 32 {
+    store8(rt_out + i, load8(a + i) ^ load8(b + i))
+    i = i + 1
+  }
+  rt_out = rt_out + 32
+}
+
+// サーバーがこのユーザーをまだ覚えていないときは、パスワードそのものが必要になる。
+// 同じ機械の中のソケットならそのまま、ネットワークなら公開鍵で暗号にして送る。
+fn rt_db_full_login(nonce: i64) {
+  rt_db_begin_packet()
+  if rt_mysql_unix {
+    rt_put(rt_mysql_password)
+    rt_put_zero()
+    rt_db_send_packet()
+    return
+  }
+  store8(rt_out, 2)
+  rt_out = rt_out + 1
+  rt_db_send_packet()
+  let p = rt_db_packet()
+  if load8(p) != 1 { rt_db_down("公開鍵を受け取れません") }
+  let size = rt_mysql_password.len + 1
+  let text = alloc(size)
+  copy(text, str_ptr(rt_mysql_password), size - 1)
+  store8(text + size - 1, 0)
+  let mut i = 0
+  while i < size {
+    store8(text + i, load8(text + i) ^ load8(nonce + i % 20))
+    i = i + 1
+  }
+  rt_db_begin_packet()
+  let n = rt_rsa_encrypt(p + 1, rt_packet_len - 1, text, size, rt_out)
+  if n == 0 { rt_db_down("公開鍵の形を理解できません") }
+  rt_out = rt_out + n
+  rt_db_send_packet()
+}
+
+// ---- SQL を溜めて送る ----
+
+fn rt_sql_reset() {
+  let mut w = rt_w
+  w.join = 0
+  rt_out = rt_w_address() + RT_W_SQL + 5
+  rt_out_end = rt_out + RT_SQL_SIZE - 64
+}
+
+// 文を 1 つ書き始める。fail は、キーが重複したときに返すエラーの名前。
+fn rt_sql_mark(fail_name: str) {
+  rt_sql_close()
+  let mut w = rt_w
+  if w.marks > 0 { rt_put(";") }
+  let mark = rt_w_address() + RT_W_MARKS + w.marks * 16
+  store64(mark, str_ptr(fail_name))
+  store64(mark + 8, fail_name.len)
+  w.marks = w.marks + 1
+}
+
+fn rt_sql_next(fail_name: str) {
+  let mut w = rt_w
+  if !w.grouped { rt_sql_space() }
+  if w.tx && !w.tx_open {
+    w.tx_open = true
+    rt_sql_mark("")
+    rt_put("BEGIN")
+  }
+  rt_sql_mark(fail_name)
+}
+
+// ---- 続けて書く行を、1 つの INSERT にまとめる ----
+//
+//   INSERT INTO T (...) VALUES (1,2),(1,3),(1,4) AS new ON DUPLICATE KEY UPDATE ...
+//
+// 文の数が減ると、MySQL の負担が大きく減る。次も同じ形かもしれないので、
+// 行を書いたところで止めておき、違う文が来たときか送るときに、後ろの部分を付ける。
+
+const RT_MAX_JOIN = 500 // 1 つの文にまとめる行の数
+
+// 直前の文に続けられるなら true を返す。kind はテーブルと操作ごとの番号。
+fn rt_sql_join(kind: i64, fail_name: str) -> bool {
+  let mut w = rt_w
+  if w.join != kind || w.join_name != str_ptr(fail_name) || w.joined >= RT_MAX_JOIN || rt_out_end - rt_out < RT_SQL_LOW {
+    return false
+  }
+  w.joined = w.joined + 1
+  return true
+}
+
+fn rt_sql_joinable(kind: i64, fail_name: str, tail: str) {
+  let mut w = rt_w
+  if w.join == 0 {
+    w.join = kind
+    w.join_name = str_ptr(fail_name)
+    w.joined = 1
+    w.tail = tail
+  }
+}
+
+fn rt_sql_close() {
+  let mut w = rt_w
+  if w.join == 0 { return }
+  w.join = 0
+  rt_put(w.tail)
+}
+
+// 今の文の名前は、キーの重複ではなく、値の範囲を外れたときのもの。
+fn rt_sql_limit() {
+  let w = rt_w
+  let size = rt_w_address() + RT_W_MARKS + w.marks * 16 - 8
+  let n = load64(size)
+  if n > 0 { store64(size, n | RT_LIMIT_MARK) }
+}
+
+// 残りが少なければ、溜めた分を先に送る。
+fn rt_sql_space() {
+  if rt_w.marks > RT_MAX_MARKS - 16 || rt_out_end - rt_out < RT_SQL_LOW { rt_db_run() }
+}
+
+// 続けて書かれた読み取りを、まとめて送る準備。この後、読む文を全部溜めてから、順番に結果を受け取る。
+// 途中で先に送ってしまうと、まだ受け取る番でない結果が届くので、ここで空きを作っておく。
+fn rt_db_group() {
+  let mut w = rt_w
+  rt_db_save()
+  rt_sql_space()
+  w.grouped = true
+}
+
+fn rt_sql_i64(v: i64) { rt_put_i32(v) }
+fn rt_sql_i32(v: i64) { rt_put_i32(v) }
+fn rt_sql_bool(v: bool) { if v { rt_put("1") } else { rt_put("0") } }
+fn rt_sql_str(s: str) {
+  rt_put("_utf8mb4 ")
+  rt_sql_hex(str_ptr(s), s.len)
+}
+
+// X'e589a3' の形で書く。
+fn rt_sql_hex(p: i64, size: i64) {
+  rt_room(size * 2 + 20)
+  let q = rt_out
+  store16(q, 0x2758) // X'
+  hex(q + 2, p, size)
+  let end = q + 2 + size * 2
+  store8(end, '\'')
+  rt_out = end + 1
+}
+
+// 溜めた SQL を送り、返事が届き始めるまで待つ。
+fn rt_db_send() {
+  rt_sql_close()
+  let mut w = rt_w
+  let base = rt_w_address() + RT_W_SQL
+  store32(base, rt_out - base - 4)
+  store8(base + 4, 3) // COM_QUERY
+  w.sent = true
+  w.pending = true
+  w.asked = w.marks
+  w.unread = w.marks
+  w.marks = 0
+  w.grouped = false
+  rt_db_write(base, rt_out - base)
+  rt_sql_reset()
+  rt_db_wait()
+}
+
+// 返事を、行が届く文まで読み進めて true を返す。最後まで行がなければ false。
+fn rt_db_result() -> bool {
+  let mut w = rt_w
+  while w.unread > 0 {
+    let p = rt_db_packet()
+    let kind = load8(p)
+    w.unread = w.unread - 1
+    if kind == 255 { // MySQL は、残りの文を実行しない
+      let mark = rt_w_address() + RT_W_MARKS + (w.asked - w.unread - 1) * 16
+      w.pending = false
+      w.unread = 0
+      rt_db_failed(p, mark)
+    }
+    if kind != 0 { // 列の数。続けて列の説明が届くが、形は知っているので読み飛ばす
+      rt_db_skip(kind)
+      return true
+    }
+  }
+  w.pending = false
+  return false
+}
+
+fn rt_db_skip(count: i64) {
+  let mut w = rt_w
+  let mut k = count
+  while k > 0 {
+    let have = w.rx_end - w.rx_pos
+    if have >= 4 {
+      let size = 4 + (load32(w.rx_pos) & 0xffffff)
+      if have >= size {
+        w.rx_pos = w.rx_pos + size
+        k = k - 1
+        continue
+      }
+    }
+    rt_db_packet() // まだ届いていない
+    k = k - 1
+  }
+}
+
+// 行を返さない文だけを送り、全部成功したことを確かめる。
+fn rt_db_run() {
+  if rt_w.marks == 0 { return }
+  rt_db_send()
+  if rt_db_result() { panic("MySQL が思わぬ行を返しました") }
+}
+
+// SELECT の結果を読む準備をする。まとめて送った分が残っていれば、その続き。なければ送る。
+fn rt_db_query() {
+  if rt_w.unread == 0 { rt_db_send() }
+  if !rt_db_result() { panic("MySQL が行を返しませんでした") }
+}
+
+// 必要な行がなかった。まとめて送った残りの結果を読み捨てて、接続を使い続けられるようにする。
+fn rt_db_missing(fail_name: str) {
+  while rt_w.unread > 0 {
+    if rt_db_result() {
+      while rt_db_row() { }
+    }
+  }
+  fail_with(fail_name)
+}
+
+// 次の行に進む。なければ false。
+fn rt_db_row() -> bool {
+  let mut w = rt_w
+  let p = rt_db_packet()
+  let kind = load8(p)
+  if kind == 254 {
+    w.pending = w.unread > 0
+    return false
+  }
+  if kind == 255 {
+    w.pending = false
+    w.unread = 0
+    rt_db_failed(p, rt_w_address() + RT_W_MARKS + RT_MAX_MARKS * 16)
+  }
+  rt_row = p
+  return true
+}
+
+// 1 行だけのはずの結果を読み終える。
+fn rt_db_last() { if rt_db_row() { panic("MySQL が 2 行以上を返しました") } }
+
+// ---- 行の中の値 ----
+
+// 次の項目を、届いたデータの中を指したまま返す。
+fn rt_db_field() -> str {
+  let mut p = rt_row
+  let mut n = load8(p)
+  p = p + 1
+  if n == 252 {
+    n = load16(p)
+    p = p + 2
+  } else if n == 253 {
+    n = load32(p) & 0xffffff
+    p = p + 3
+  } else if n > 250 {
+    panic("MySQL の値が NULL です。? を付けるか、テーブルの形を zuno schema と合わせてください")
+  }
+  rt_row = p + n
+  return make_str(p, n)
+}
+
+// NULL なら読み進めて true を返す。
+fn rt_db_null() -> bool {
+  if load8(rt_row) != 251 { return false }
+  rt_row = rt_row + 1
+  return true
+}
+
+// 値がないかもしれないもの同士の、中身の比較。
+fn rt_same_i64(a: i64?, b: i64?) -> bool {
+  if a == none || b == none { return a == none && b == none }
+  return a.or(0) == b.or(0)
+}
+fn rt_same_i32(a: i32?, b: i32?) -> bool {
+  if a == none || b == none { return a == none && b == none }
+  return a.or(0) == b.or(0)
+}
+fn rt_same_bool(a: bool?, b: bool?) -> bool {
+  if a == none || b == none { return a == none && b == none }
+  return a.or(false) == b.or(false)
+}
+fn rt_same_str(a: str?, b: str?) -> bool {
+  if a == none || b == none { return a == none && b == none }
+  return a.or("") == b.or("")
+}
+fn rt_same_Instant(a: Instant?, b: Instant?) -> bool {
+  if a == none || b == none { return a == none && b == none }
+  return a.or(0) == b.or(0)
+}
+fn rt_same_GameDay(a: GameDay?, b: GameDay?) -> bool {
+  if a == none || b == none { return a == none && b == none }
+  return a.or(0) == b.or(0)
+}
+
+fn rt_db_i64() -> i64 {
+  let s = rt_db_field()
+  let mut p = str_ptr(s)
+  let end = p + s.len
+  let negative = s.len > 0 && load8(p) == '-'
+  if negative { p = p + 1 }
+  let size = end - p
+  if size <= 0 { panic("MySQL の値が整数ではありません") }
+  let mut v = 0
+  let mut bad = 0
+  if size < 4 { // 短い数は 1 桁ずつのほうが速い
+    while p < end {
+      let digit = load8(p) ^ '0'
+      if digit > 9 { bad = 1 }
+      v = wrap_sub(wrap_mul(v, 10), digit)
+      p = wrap_add(p, 1)
+    }
+  } else {
+    // 8 桁ずつ読む。先頭の 1 から 8 桁は、その手前の関係ないバイトを '0' に置き換えて読む。
+    // 手前には、パケットの長さなどと、受信用の場所の前の余白がある。
+    p = wrap_add(p, wrap_add(wrap_sub(size, 1) & 7, 1))
+    let first = load64(wrap_sub(p, 8))
+    // 残す桁の数は size を 8 で割った余り (0 なら 8)。消すビット数は -size*8 を 64 で割った余り
+    let before = wrap_sub(shift_left(1, wrap_mul(wrap_sub(0, size), 8) & 63), 1)
+    let digits = first ^ (first ^ 0x3030303030303030) & before
+    bad = rt_not_digits(digits)
+    v = wrap_sub(0, rt_parse_8digits(digits))
+    while p < end {
+      let eight = load64(p)
+      bad = bad | rt_not_digits(eight)
+      v = v * 100000000 - rt_parse_8digits(eight)
+      p = wrap_add(p, 8)
+    }
+  }
+  if bad != 0 { panic("MySQL の値が整数ではありません") }
+  if negative { return v }
+  return -v
+}
+
+fn rt_db_i32() -> i32 { return rt_db_i64() }
+fn rt_db_bool() -> bool { return rt_db_i64() != 0 }
+
+fn rt_db_str() -> str {
+  let s = rt_db_field()
+  let p = alloc(s.len)
+  copy(p, str_ptr(s), s.len)
+  return make_str(p, s.len)
+}
+
+// ---- トランザクション ----
+
+// api の処理を始める前に呼ばれる。tx は書き込みがあるか、once は idempotent か。
+fn rt_db_start(tx: bool, once: bool) {
+  let mut w = rt_w
+  w.tx = tx
+  w.once = once
+  w.grouped = false
+  w.unread = 0
+  rt_sql_reset()
+  if !once { return }
+  if w.key.len == 0 {
+    rt_status = 400
+    throw("IdempotencyKeyRequired")
+  }
+  // 同じキーで中身の違うリクエストが届いたら断れるように、ハッシュを残す。
+  let mut body = rt_w_address() + RT_W_BODY
+  if rt_packed { body = rt_unpacked }
+  let p = alloc(32 + w.path.len)
+  rt_sha_finish(rt_sha_init, 0, body, rt_js_end - body, p)
+  copy(p + 32, str_ptr(w.path), w.path.len)
+  rt_sha_finish(rt_sha_init, 0, p, 32 + w.path.len, p)
+  w.request = p
+}
+
+// lock で読んだ行を覚える。後ろには、読んだときのままの控えが並んでいる。
+fn rt_db_track(table: i64, row: i64) {
+  let mut w = rt_w
+  if w.rows == RT_MAX_ROWS { panic("1 回のリクエストで lock できるのは 256 行までです") }
+  let p = rt_w_address() + RT_W_ROWS + w.rows * 16
+  store64(p, table)
+  store64(p + 8, row)
+  w.rows = w.rows + 1
+}
+
+// lock した行のうち、変わったものを UPDATE する。
+fn rt_db_save() {
+  let w = rt_w
+  let mut i = 0
+  while i < w.rows {
+    let p = rt_w_address() + RT_W_ROWS + i * 16
+    rt_save_row(load64(p), load64(p + 8))
+    i = i + 1
+  }
+}
+
+// api の処理が終わった。これから書くものを、レスポンスに切り替える。
+fn rt_db_reply() {
+  let mut w = rt_w
+  rt_db_save()
+  w.out = rt_out
+  rt_out = rt_w_address() + RT_W_OUT
+  rt_out_end = rt_out + RT_MAX_RESPONSE
+  rt_close = w.closing
+  rt_put_head(200)
+  w.reply = rt_out
+}
+
+// 全ての変更を確定する。レスポンスとログも、同じトランザクションで保存する。
+fn rt_db_commit() {
+  let mut w = rt_w
+  w.reply_end = rt_out
+  rt_out = w.out
+  rt_out_end = rt_w_address() + RT_W_SQL + RT_SQL_SIZE - 59
+  if w.once {
+    // 冪等キーの登録は最後。同じキーの処理が先に成功していれば、ここで重複のエラーになり、
+    // ここまでの変更も全部取り消される。同じ行に 2 回書かずに済むように、最初には登録しない。
+    rt_sql_next("")
+    store64(rt_w_address() + RT_W_MARKS + w.marks * 16 - 16, RT_ONCE_MARK)
+    rt_put("INSERT INTO `zuno_idempotency` (`player_id`,`idem_key`,`request`,`response`,`log`) VALUES (")
+    rt_put_i32(rt_player)
+    rt_put(",")
+    rt_sql_hex(str_ptr(w.key), w.key.len)
+    rt_put(",")
+    rt_sql_hex(w.request, 32)
+    rt_put(",")
+    rt_sql_hex(w.reply, w.reply_end - w.reply)
+    rt_put(",")
+    let log = rt_w_address() + RT_W_LOG
+    rt_sql_hex(log, rt_log - log)
+    rt_put(")")
+  }
+  if w.tx_open {
+    rt_sql_mark("")
+    rt_put("COMMIT")
+    w.committing = true
+  }
+  rt_db_run()
+  w.committing = false
+  w.tx_open = false
+}
+
+fn rt_sql_once_key() {
+  let w = rt_w
+  rt_put("`player_id`=")
+  rt_put_i32(rt_player)
+  rt_put(" AND `idem_key`=")
+  rt_sql_hex(str_ptr(w.key), w.key.len)
+}
+
+fn rt_db_rollback() {
+  let mut w = rt_w
+  w.marks = 0
+  w.tx_open = false
+  rt_sql_reset()
+  rt_sql_mark("")
+  rt_put("ROLLBACK")
+  rt_db_run()
+}
+
+// 同じ冪等キーの処理が前に成功していないかを調べ、していれば、そのときのレスポンスを返す。
+// 登録が重複したとき (w.replay) のほか、失敗を返す前にも呼ぶ。送り直されたリクエストは、
+// 前の成功でジェムが減っているなどの理由で、先に失敗することがあるため。
+// ログももう一度出す。前回、COMMIT の直後に落ちて、出せていないかもしれないため。
+// id が同じなので、集計側で除ける。
+fn rt_db_replay() {
+  let mut w = rt_w
+  w.marks = 0
+  w.found = false
+  rt_sql_reset()
+  rt_status = 503
+  if !w.replay && rt_same_running() { throw("Unavailable") } // まだ結果が決まっていない
+  rt_sql_mark("")
+  rt_put("SELECT `request`=")
+  rt_sql_hex(w.request, 32)
+  rt_put(",`response`,`log` FROM `zuno_idempotency` WHERE ")
+  rt_sql_once_key()
+  rt_db_query()
+  if !rt_db_row() {
+    if !w.replay { return }
+    w.retry = true // ちょうど消された
+    throw("Unavailable")
+  }
+  w.found = true
+  let same = rt_db_bool()
+  let body = rt_db_field()
+  let log = rt_db_field()
+  rt_out = rt_w_address() + RT_W_OUT
+  rt_out_end = rt_out + RT_MAX_RESPONSE
+  rt_close = w.closing
+  rt_put_head(200)
+  w.reply = rt_out
+  rt_put(body)
+  w.reply_end = rt_out
+  if log.len > RT_MAX_LOG { panic("保存されているログが大きすぎます") }
+  copy(rt_log, str_ptr(log), log.len)
+  rt_log = rt_log + log.len
+  rt_db_last()
+  if !same {
+    rt_log = rt_w_address() + RT_W_LOG
+    rt_status = 422
+    throw("IdempotencyKeyReused")
+  }
+}
+
+// 古い冪等レコードを消す。1 度に消しすぎると、他のリクエストを待たせるので、少しずつ繰り返す。
+fn rt_db_clean() {
+  let mut w = rt_w
+  rt_sql_reset()
+  rt_sql_mark("")
+  rt_put("DELETE FROM `zuno_idempotency` WHERE `created_at`<NOW()-INTERVAL ")
+  rt_put_i32(rt_keep_seconds())
+  rt_put(" SECOND ORDER BY `created_at` LIMIT ")
+  rt_put_i32(RT_CLEAN_ROWS)
+  rt_db_send()
+  let p = rt_db_packet()
+  w.unread = 0
+  w.pending = false
+  if load8(p) == 255 { rt_db_failed(p, rt_w_address() + RT_W_MARKS + RT_MAX_MARKS * 16) }
+  // [0][消した行の数]。250 より大きい数は [252][2 バイト]
+  if load8(p + 1) == 252 && load16(p + 2) >= RT_CLEAN_ROWS { rt_clean_at = 1 } // まだあるので、すぐに続ける
+}
+
+// 同じプレイヤーの同じキーのリクエストを、別の作業場所で処理しているか。
+fn rt_same_running() -> bool {
+  let w = rt_w
+  let mut i = 0
+  while i < rt_worker_count {
+    let p = rt_workers + i * RT_WORKER_SIZE
+    let other = rt_worker(p)
+    if p != rt_w_address() && other.running && other.has_player && other.player == rt_player && other.key == w.key { return true }
+    i = i + 1
+  }
+  return false
+}
