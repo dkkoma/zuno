@@ -88,14 +88,14 @@ fn rt_format_u63(end: i64, n: i64, table: i64) -> i64 {
   let mut v = n
   while v >= 100000000 { // 大きい数は 8 桁ずつ
     let q = v / 100000000
-    p = p - 8
-    store64(p, rt_8digits(v - q * 100000000))
+    p = wrap_sub(p, 8)
+    store64(p, rt_8digits(wrap_sub(v, wrap_mul(q, 100000000))))
     v = q
   }
-  while v >= 100 {
-    let q = v / 100
-    p = p - 2
-    store16(p, load16(table + (v - q * 100) * 2))
+  while v >= 100 { // ここでは v は 8 桁以下なので、100 で割るのを、掛け算 1 回で済ませられる
+    let q = shift_right(wrap_mul(v, 1374389535), 37)
+    p = wrap_sub(p, 2)
+    store16(p, load16(table + wrap_sub(v, wrap_mul(q, 100)) * 2))
     v = q
   }
   if v >= 10 {
@@ -112,8 +112,8 @@ fn rt_format_u63(end: i64, n: i64, table: i64) -> i64 {
 // 1 つの整数の中で同時に割っていく。10486 を掛けて 2^20 で割ると、100 で割った商に、
 // 103 を掛けて 2^10 で割ると、10 で割った商になる (この桁数の範囲では、誤差が出ない)。
 fn rt_8digits(v: i64) -> i64 {
-  let high = v / 10000
-  let fours = wrap_add(high, wrap_mul(v - high * 10000, 0x100000000))
+  let high = shift_right(wrap_mul(v, 3518437209), 45) // v / 10000。8 桁までなら正しい
+  let fours = wrap_add(high, wrap_mul(wrap_sub(v, wrap_mul(high, 10000)), 0x100000000))
   let hundreds = shift_right(wrap_mul(fours, 10486), 20) & 0x0000007f0000007f
   let twos = wrap_add(hundreds, wrap_mul(wrap_add(fours, wrap_mul(hundreds, -100)), 0x10000))
   let tens = shift_right(wrap_mul(twos, 103), 10) & 0x000f000f000f000f
