@@ -1,0 +1,33 @@
+{
+  "Item": [
+    {"id": 1, "name": "伝説の剣", "rare": true},
+    {"id": 2, "name": "銀の盾", "rare": false},
+    {"id": 3, "name": "薬草", "rare": false},
+    {"id": 4, "name": "新年の鏡餅", "rare": true}
+  ],
+  "Banner": [
+    {
+      "id": 1,
+      "name": "いつものガチャ",
+      "cost": 300,
+      "starts": "2026-01-01T00:00:00+09:00",
+      "ends": "2100-01-01T00:00:00+09:00",
+      "prizes": [
+        {"item_id": 1, "weight": 3},
+        {"item_id": 2, "weight": 17},
+        {"item_id": 3, "weight": 80}
+      ]
+    },
+    {
+      "id": 2,
+      "name": "新年ガチャ",
+      "cost": 250,
+      "starts": "2027-01-01T04:00:00+09:00",
+      "ends": "2027-01-08T04:00:00+09:00",
+      "prizes": [
+        {"item_id": 4, "weight": 5},
+        {"item_id": 2, "weight": 95}
+      ]
+    }
+  ]
+}

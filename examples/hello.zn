@@ -1,0 +1,9 @@
+// zuno で書いた最初のプログラム
+fn main() {
+  print("Hello, zuno!")
+  greet()
+}
+
+fn greet() {
+  print("こんにちは")
+}

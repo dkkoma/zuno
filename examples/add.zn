@@ -1,0 +1,5 @@
+// 足し算をする API。
+//   curl localhost:18080/add -d '{"a": 1, "b": 2}'
+api /add (a: i64, b: i64) -> { sum: i64 } {
+  return { sum: a + b }
+}

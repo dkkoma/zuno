@@ -1,0 +1,144 @@
+// ガチャを引く API の見本。
+//
+//   go run ./cmd/zuno run examples/gacha.zn
+//
+//   U=localhost:18080
+//   curl $U/register -d '{"device_key": "端末が最初に作った長い乱数", "name": "勇者"}'
+//   TOKEN=$(curl -s $U/login -d '{"device_key": "端末が最初に作った長い乱数"}' | cut -d'"' -f4)
+//   curl $U/banners -d '{}'
+//   curl $U/bonus -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: 1" -d '{}'
+//   curl $U/gacha/draw -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: 2" -d '{"banner_id": 1, "count": 10}'
+//   curl $U/home -H "Authorization: Bearer $TOKEN" -d '{}'
+//
+// Idempotency-Key を変えずにもう一度引くと、ジェムは減らず、前と同じ結果が返る。
+// 景品の確率や開催期間は gacha.json にある。動かしたまま書き換えると、数秒で切り替わる。
+// 開催期間を試すには、環境変数 TEST_NOW=2027-03-01T12:00:00+09:00 のように時計をずらす。
+const FIRST_GEMS = 9000
+const BONUS_GEMS = 100
+
+// ゲームの中の 1 日は、朝 4 時に始まる。
+config {
+  game_day { zone: "Asia/Tokyo", reset: 04:00 }
+}
+
+// マスターデータ。ref を付けた番号は、その行があることを起動時に確かめる。
+master Item { id: i32 key, name: str, rare: bool }
+struct Prize { item_id: i32 ref Item, weight: i32(0..) } // 負の重みも、起動時に断る
+master Banner {
+  id: i32 key
+  name: str
+  cost: i32(0..)
+  starts: Instant
+  ends: Instant
+  prizes: [Prize; ..50]
+}
+
+// テーブルの行は 1 人につき 1 行か、1 人の持ち物 1 種類につき 1 行。
+table Player {
+  id: i64 key
+  name: str(20)
+  gems: i32(0..)
+}
+table Device {
+  key_hash: str(64) key
+  player_id: i64
+}
+table PlayerItem {
+  player_id: i64 key
+  item_id: i32 key
+  count: i32
+}
+
+table LoginBonus {
+  player_id: i64 key
+  day: GameDay key
+}
+
+event Registered { name: str }
+event BonusReceived { day: GameDay, gems: i32 }
+event GachaDrawn { banner_id: i32, master: str, count: i32, gems: i32, items: [Item; ..10] }
+
+// 端末の鍵は、ハッシュだけを保存する。データベースが漏れても、ログインには使えない。
+api /register (device_key: str, name: str(20)) -> { player_id: i64 } {
+  require device_key.len >= 32 else fail WeakDeviceKey
+  require name.len > 0 else fail BadName
+  let player_id = new_id()
+  Device.insert({ key_hash: sha256(device_key), player_id }) else fail AlreadyRegistered
+  Player.insert({ id: player_id, name, gems: FIRST_GEMS })
+  log Registered { name }
+  return { player_id }
+}
+
+api /login (device_key: str) -> { token: str } {
+  let device = Device.get(sha256(device_key)) else fail UnknownDevice
+  return { token: issue_token(device.player_id, 1h) }
+}
+
+api /home () -> { player: Player, items: [PlayerItem; ..100] } auth player_id {
+  let player = Player.get(player_id) else fail UnknownPlayer
+  let items: [PlayerItem; ..100] = PlayerItem.list(player_id)
+  return { player, items }
+}
+
+// 1 日 1 回のボーナス。同じ日の行が既にあれば、insert が失敗する。
+api /bonus () -> { day: GameDay, gems: i32, next: Instant } auth player_id idempotent {
+  let day = today()
+  LoginBonus.insert({ player_id, day }) else fail AlreadyReceived
+  let mut player = Player.lock(player_id) else fail UnknownPlayer
+  player.gems = player.gems + BONUS_GEMS
+  log BonusReceived { day, gems: player.gems }
+  return { day, gems: player.gems, next: day_start(day + 1) }
+}
+
+// 今開いているガチャの一覧。
+api /banners () -> { banners: [Banner; ..20] } {
+  let all = Banner.all()
+  let mut banners: [Banner; ..20] = []
+  let mut i = 0
+  while i < all.len {
+    if is_open(all[i]) { banners.push(all[i]) }
+    i = i + 1
+  }
+  return { banners }
+}
+
+fn is_open(banner: Banner) -> bool { return banner.starts <= now() && now() < banner.ends }
+
+// この中の変更は、全部まとめて確定するか、全部なかったことになる。
+// idempotent を付けると、通信が切れて送り直されても、1 回しか引かれない。
+api /gacha/draw (banner_id: i32, count: i32) -> { items: [Item; ..10], gems: i32 } auth player_id idempotent {
+  require count == 1 || count == 10 else fail BadCount
+  let banner = Banner.get(banner_id) else fail UnknownBanner
+  require is_open(banner) else fail BannerClosed
+
+  // lock した行は、ほかのリクエストが同時に変えることはない。書き換えれば保存される。
+  let mut player = Player.lock(player_id) else fail UnknownPlayer
+  require player.gems >= count * banner.cost else fail NotEnoughGems
+  player.gems = player.gems - count * banner.cost
+
+  let mut items: [Item; ..10] = []
+  while items.len < count {
+    let item = Item.get(pick(banner.prizes)) else fail UnknownItem
+    PlayerItem.add({ player_id, item_id: item.id, count: 1 })
+    items.push(item)
+  }
+  log GachaDrawn { banner_id, master: master_version(), count, gems: player.gems, items }
+  return { items, gems: player.gems }
+}
+
+// 重みに比例した確率で 1 つ選ぶ。重みが 3 と 97 なら、3% と 97% になる。
+fn pick(prizes: [Prize; ..50]) -> i32 {
+  let mut total = 0
+  let mut i = 0
+  while i < prizes.len {
+    total = total + prizes[i].weight
+    i = i + 1
+  }
+  let mut roll = random(total)
+  i = 0
+  while roll >= prizes[i].weight {
+    roll = roll - prizes[i].weight
+    i = i + 1
+  }
+  return prizes[i].item_id
+}

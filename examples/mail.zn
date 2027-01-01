@@ -1,0 +1,83 @@
+// プレゼントボックスの見本。検索、続きの読み取り、省略できる値、削除を使う。
+//
+//   go run ./cmd/zuno run examples/mail.zn
+//   go run ./cmd/zuno sdk examples/mail.zn > api.gd     Godot から呼ぶためのファイル
+//
+//   U=localhost:18080
+//   curl $U/join -d '{"name": "勇者"}'                  # もう一度送ると NameTaken
+//   TOKEN=…
+//   curl $U/mail/send -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: 1" -d '{"to": "勇者", "title": "どうぞ", "gems": 50}'
+//   curl $U/mail/list -H "Authorization: Bearer $TOKEN" -d '{}'
+//   curl $U/mail/open -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: 2" -d '{"mail_id": "…"}'
+config {
+  idempotent { keep: 7d } // 冪等キーを取っておく期間。過ぎたものは、サーバーが裏で少しずつ消す
+}
+
+// i32(0..) は 0 以上。プログラムに誤りがあっても、マイナスのジェムは保存されない。
+// unique を付けると、その項目で引けて、同じ値の行は 2 つ作れない。
+table Player {
+  id: i64 key
+  name: str(20) unique
+  gems: i32(0..)
+}
+
+// ? を付けた項目は、値がないことがある。JSON では null、MySQL では NULL になる。
+table Mail {
+  player_id: i64 key
+  mail_id: i64 key
+  title: str(40)
+  gems: i32(0..1000)?
+  opened: Instant?
+  expires: Instant
+}
+
+event MailOpened { mail_id: i64, gems: i32 }
+
+api /join (name: str(20)) -> { player_id: i64, token: str } {
+  require name.len > 0 else fail BadName
+  let id = new_id()
+  Player.insert({ id, name, gems: 100 }) else fail NameTaken
+  return { player_id: id, token: issue_token(id, 1h) }
+}
+
+// 引数の型に範囲を書くと、外れた値は、ここへ来る前に 400 で断られる。
+api /mail/send (to: str(20), title: str(40), gems: i32(1..1000)?) auth player_id idempotent {
+  let target = Player.get_by_name(to) else fail UnknownPlayer
+  let amount = gems.or(0) // なければ 0
+  if amount > 0 {
+    let mut me = Player.lock(player_id) else fail UnknownPlayer
+    require me.gems >= amount else fail NotEnoughGems
+    me.gems = me.gems - amount
+  }
+  Mail.insert({ player_id: target.id, mail_id: new_time_id(), title, gems, opened: none, expires: now() + 30d })
+}
+
+// 新しい順に 20 通ずつ。new_time_id で作った番号は、作った順に並ぶ。続きは、最後の mail_id を before に入れて読む。
+api /mail/list (before: i64?) -> { mails: [Mail; ..20] } auth player_id {
+  if before == none {
+    let mails: [Mail; ..20] = Mail.last(player_id)
+    return { mails }
+  }
+  let mails: [Mail; ..20] = Mail.last_before(player_id, before.or(0))
+  return { mails }
+}
+
+api /mail/open (mail_id: i64) -> { gems: i32 } auth player_id idempotent {
+  let mut mail = Mail.lock(player_id, mail_id) else fail UnknownMail
+  let mut player = Player.lock(player_id) else fail UnknownPlayer
+  require mail.opened == none else fail AlreadyOpened
+  require now() < mail.expires else fail Expired
+  let gems = mail.gems else fail NoGift
+  mail.opened = now()
+  player.gems = player.gems + gems
+  log MailOpened { mail_id, gems }
+  return { gems: player.gems }
+}
+
+api /mail/delete (mail_id: i64) auth player_id { Mail.delete(player_id, mail_id) }
+
+// 退会。キーの前半が一致する行を、まとめて消す。
+api /leave () auth player_id {
+  Mail.delete_all(player_id)
+  Player.delete(player_id)
+}
