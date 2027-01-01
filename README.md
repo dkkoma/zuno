@@ -1,0 +1,57 @@
+# zuno
+
+ゲームの HTTP POST API サーバーに特化した、小さなプログラミング言語。
+コンパイラは Go(標準ライブラリのみ)、ランタイムは zuno 自身で書いてあり、
+`api` を書いたファイル 1 つから、外部依存のない Linux x86-64 の実行ファイル 1 つができる。
+
+学習と趣味のための実験で、本番で使える段階ではない。暗号の実装も、専門家の確認を受けていない。
+
+## 使い方
+
+必要なもの: Go と Docker。道具(アセンブラとリンカ)は、最初の実行時にコンテナとして作られる。
+
+```
+go run ./cmd/zuno run examples/gacha.zn      # 使い捨ての MySQL を用意し、localhost:18080 で動かす
+go run ./cmd/zuno build examples/gacha.zn    # build/gacha を作る
+go run ./cmd/zuno schema examples/gacha.zn   # テーブルを作る SQL
+go run ./cmd/zuno sdk examples/gacha.zn      # Godot から呼ぶための GDScript
+go run ./cmd/zuno asm examples/hello.zn      # アセンブリを見る
+```
+
+| 見本 | 内容 |
+|---|---|
+| `examples/hello.zn` `fizzbuzz.zn` `count.zn` | 言語の基本 |
+| `examples/gacha.zn` | ガチャ。認証、マスターデータ、冪等性、分析ログ |
+| `examples/mail.zn` | プレゼントボックス。検索、ページ送り、省略できる値、削除 |
+
+## 動かすときの環境変数
+
+| 名前 | 中身 |
+|---|---|
+| `PORT` | 待ち受ける番号 |
+| `MYSQL_HOST` | `IP アドレス:番号` か、`/` で始まるソケットの場所 |
+| `MYSQL_USER` `MYSQL_PASSWORD` `MYSQL_DATABASE` | 接続先 |
+| `MYSQL_CONNECTIONS` | MySQL の接続数。既定は 16 |
+| `TOKEN_KEYS` | 認証の鍵。`番号:16 進 64 文字`。カンマで複数書ける |
+| `MASTER_FILE` | マスターデータの JSON |
+| `TEST_NOW` | 起動したときの時刻。開催前のイベントを試すため |
+
+## 中を読む順番
+
+1. `cmd/zuno/main.go` の `compileSource`: 全体の流れ
+2. `internal/syntax`: 文字の並びを、構文木にする
+3. `internal/server`: `api` や `table` から、専用の JSON パーサや SQL を作る
+4. `internal/check`: 型の検査
+5. `internal/codegen`: アセンブリにする
+6. `internal/runtime/*.zn`: サーバー、MySQL との通信、JSON、zstd、暗号
+
+設計の理由と計測の結果は [docs/design.md](docs/design.md) にある。
+
+## テストと計測
+
+```
+go test ./...                 # 全部。Docker を使う。1 分弱
+bench/run.sh                  # CPU だけの API を Go と比べる
+bench/mysql.sh                # 計測用の MySQL を準備する
+bench/soak.sh 5m              # でたらめなリクエストを流し続け、メモリの増え方を見る
+```
