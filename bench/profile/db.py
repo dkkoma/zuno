@@ -3,16 +3,18 @@
 bench/mysql.sh で MySQL を準備し、bench/dbload を 1 度動かして、プレイヤーを作っておく。
 使い方: db.py サーバー [表示する行数]
 環境変数 API=draw (既定) draw10 home で、測る API を選ぶ。ANNOTATE に関数名を並べると、命令ごとの回数も出す。
+CONNS は同時に送る人数 (既定 8)。MySQL の接続は 8 本なので、8 より多いと列に並ぶ。
+RETURNS=1 なら、CPU が関数の戻り先の予測を外すはずの回数も出す。
 """
 import base64, bisect, collections, hashlib, hmac, os, re, socket, struct, subprocess, sys, time
 
 server = sys.argv[1]
 API = os.environ.get("API", "draw")
-CONNS, ROUNDS = 8, 2 if API == "draw10" else 5
+CONNS, ROUNDS = int(os.environ.get("CONNS") or 8), 2 if API == "draw10" else 5
 KEY = bytes(range(32))
 run = str(time.time_ns())
 env = {"PORT": "9000", "TOKEN_KEYS": "1:" + KEY.hex(), "MASTER_FILE": "/g/gacha.json", "MYSQL_HOST": os.environ["MYSQL_HOST"], "GOMAXPROCS": "1",
-       "MYSQL_USER": "zuno", "MYSQL_PASSWORD": "zuno", "MYSQL_DATABASE": "zuno", "MYSQL_CONNECTIONS": str(CONNS)}
+       "MYSQL_USER": "zuno", "MYSQL_PASSWORD": "zuno", "MYSQL_DATABASE": "zuno", "MYSQL_CONNECTIONS": "8"}
 path, body = {"draw": ("/gacha/draw", '{"banner_id":1,"count":1}'), "draw10": ("/gacha/draw", '{"banner_id":1,"count":10}'), "home": ("/home", "{}")}[API]
 
 def token(i):
@@ -65,7 +67,8 @@ for line in subprocess.check_output(["x86_64-linux-gnu-nm", "-C", server], text=
         symbols.append((int(f[0], 16), f[2]))
 symbols.sort()
 addresses = [a for a, _ in symbols]
-per_pc = collections.Counter(int(pc, 16) for pc in re.findall(rb"\[[0-9a-f]+/([0-9a-f]+)/", measure(["-one-insn-per-tb", "-d", "exec,nochain"], "/tmp/t")))
+trace = [int(pc, 16) for pc in re.findall(rb"\[[0-9a-f]+/([0-9a-f]+)/", measure(["-one-insn-per-tb", "-d", "exec,nochain"], "/tmp/t"))]
+per_pc = collections.Counter(trace)
 counts = collections.Counter()
 for pc, n in per_pc.items():
     i = bisect.bisect_right(addresses, pc) - 1
@@ -77,6 +80,9 @@ for name, n in counts.most_common(int(sys.argv[2]) if len(sys.argv) > 2 else 30)
 text = measure(["-strace"], "/tmp/s").decode(errors="replace")
 calls = collections.Counter(re.findall(r"^\d+ (\w+)\(", text, re.M))
 print(f"システムコール: 1 回あたり {sum(calls.values()) / N:.1f} 回  " + "  ".join(f"{k} {v / N:.2f}" for k, v in calls.most_common(8)))
+if "RETURNS" in os.environ:
+    from returns import returns
+    returns(server, trace, N, lambda pc: symbols[max(bisect.bisect_right(addresses, pc) - 1, 0)][1])
 if "ANNOTATE" in os.environ:
     from annotate import annotate
     annotate(server, per_pc, N, os.environ["ANNOTATE"].split())
