@@ -593,6 +593,35 @@ func TestExactlyOnce(t *testing.T) {
 	})
 }
 
+// 問い合わせを途中で止められても (KILL)、接続が切れたときと同じように、つなぎ直してやり直す。
+func TestDBInterrupted(t *testing.T) {
+	t.Parallel()
+	db := newDatabase(t, dbSource)
+	s := startDB(t, db)
+	db.sql(t, "INSERT INTO Player (id, name, vip, gems, total) VALUES (1, '', FALSE, 5, 0)")
+	held := make(chan bool)
+	go func() {
+		db.sql(t, "BEGIN; SELECT * FROM Player WHERE id = 1 FOR UPDATE; DO SLEEP(2); COMMIT")
+		close(held)
+	}()
+	time.Sleep(700 * time.Millisecond)
+	done := make(chan string)
+	go func() {
+		status, out := s.post(t, "/rename", `{"id":1,"name":"勇者","vip":true,"total":7}`)
+		done <- fmt.Sprint(status, " ", out)
+	}()
+	time.Sleep(300 * time.Millisecond)
+	waiting := strings.Fields(db.sql(t, "SELECT id FROM information_schema.processlist WHERE db = '"+db.name+"' AND user = 'zuno' AND info LIKE '%FOR UPDATE%'"))
+	if len(waiting) != 1 {
+		t.Fatalf("行を待っている接続: %v", waiting)
+	}
+	db.sql(t, "KILL QUERY "+waiting[0])
+	if got := <-done; !strings.HasPrefix(got, "200 ") || !strings.Contains(got, "勇者") {
+		t.Error(got)
+	}
+	<-held
+}
+
 // idempotent でなければ、COMMIT の返事が届かないとき、結果が分からないことを正直に伝える。
 func TestResultUnknown(t *testing.T) {
 	t.Parallel()
