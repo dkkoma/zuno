@@ -86,7 +86,7 @@ io_uring は使える環境が限られるため、最初は epoll だけにす�
 
 ```
 table Player {
-  id: i64 key
+  id: id key
   name: str(20) unique
   gems: i32(0..)
 }
@@ -159,7 +159,7 @@ for _ in 0..count { ... }                          // 番号を使わない
 **`api` 1 つが、トランザクション 1 つ。** 当初の案にあった `tx { }` はやめた。冪等性のために、レスポンスを同じトランザクションで保存する必要があり、レスポンスが決まるのは `api` の最後だから。`fail` や実行時エラーで終わると、全ての変更が取り消される。
 
 ```
-table Player { id: i64 key, name: str(20), gems: i32 }
+table Player { id: id key, name: str(20), gems: i32 }
 
 let p = Player.get(id) else fail NotFound          // 読むだけ
 let mut p = Player.lock(id) else fail NotFound     // 確保する。書き換えると、最後に自動で保存される
@@ -170,7 +170,7 @@ Mail.delete(player_id, mail_id)                    // なければ何もしな�
 Mail.delete_all(player_id)                         // キーの前半が一致する行を全部
 
 Player.get_by_name(name) else fail NotFound        // name: str(20) unique
-Player.list_by_guild(guild)                        // guild: i64 index
+Player.list_by_guild(guild)                        // guild: id index
 Mail.last(player_id)                               // キーの大きいほうから、リストの上限まで
 Mail.last_before(player_id, mail_id)               // その続き。逆向きは first と first_after
 
@@ -283,6 +283,8 @@ master_version()          // 中身から決まる版の名前
 - `config { client { min_version: 1.4.0 } }` と書くと、`App-Version` ヘッダーがそれより古いか、ない要求に、426 `UpdateRequired` を返す。
 
 ### 5.8 ID
+
+型は `id`。0 から `i64` の最大まで。できるのは、`==` と `!=` で比べること、渡すこと、保存すること、返すことだけで、計算と大小の比較はコンパイルエラーになる。`id` にできるのは、次の 2 つの関数と `auth` の結果、外や MySQL から届いた値、プログラムに直接書いた数(`Player.get(0)` など)。計算した数は `id` にできない。JSON では文字列、MySQL では `BIGINT`。
 
 - `new_id()`: 乱数。プレイヤーの番号のように、当てられたくないものに使う。
 - `new_time_id()`: 作った順に大きくなる。手紙や履歴のように、新しい順に読む行に使う。作った時刻が分かってしまう。別のサーバーが同じミリ秒に作ったものとは、前後することがある。
@@ -1002,6 +1004,30 @@ return { token: issue_token(device.player_id, 1h) }     // SELECT `player_id` FR
 `/add` `/items` `/play` `/login` `/banners` `/mail/delete` では、大きな番号の変換の重複がないので、変わらない。
 
 Spanner の `INT64` も文字でやり取りするので、この手間はデータベースを替えても残る。
+
+### `id` 型の結果(2027-01-02)
+
+`id` の中身は、検査済みの数字だけの文字。計算できないと決まっているので、ずっと文字のまま持っていられる。`player_id` はトークンの中では数なので、リクエストの始めに 1 回だけ文字にする。JSON や MySQL から届いた ID は、数字だけかを調べてそのまま使う。SQL、応答、ログには写すだけ。
+
+| 命令数(QEMU) | 前 | 後 | |
+|---|---|---|---|
+| `/register` | 6,111 | 5,742 | −6% |
+| `/bonus` | 10,732 | 10,020 | −7% |
+| ガチャ 1 回 | 10,973 | 10,254 | −7% |
+| 10 連 | 20,304 | 18,125 | **−11%** |
+| `/home` | 6,881 | 6,427 | −7% |
+| `/join` | 6,002 | 5,942 | −1% |
+| `/mail/send` | 11,233 | 10,625 | −5% |
+| `/mail/open` | 12,336 | 10,865 | **−12%** |
+| `/mail/delete` | 5,336 | 5,072 | −5% |
+| `/leave` | 5,269 | 5,109 | −3% |
+| `/add` `/items` `/play` `/login` `/banners` `/mail/list` | | | ±0.5% 以内 |
+
+見積もりより少し大きく減ったのは、文字で届いた ID を数に直す手間もなくなったため。同じ値をもう一度文字に直すのは、見本ではログの数(`/play`)だけになった。
+
+- 変わらない `i64` の文字をコンパイラが使い回す方法でも、かなり近づけたはず(作って比べてはいない)。型にすると、届いた文字を数に直さずに済み、`id + 1` のような誤りも書けなくなる。
+- プレイヤーの ID と手紙の ID は、どちらも `id` なので、取り違えには気づかない。
+- 負の数は `id` にできない。MySQL に負の数が入っていれば、読んだときに失敗する。
 
 ### ログの時刻(2027-01-02)
 
