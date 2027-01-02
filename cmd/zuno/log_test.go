@@ -106,7 +106,7 @@ func TestLog(t *testing.T) {
 		first.Data.Items[0].ID != "9007199254740993" || first.Data.Items[0].Name != "剣\n\"" {
 		t.Errorf("中身が違います: %+v", first)
 	}
-	if when, err := time.Parse("2006-01-02T15:04:05.000000Z", first.Time); err != nil || time.Since(when).Abs() > time.Minute {
+	if when, err := time.Parse("2006-01-02T15:04:05.000000000Z", first.Time); err != nil || time.Since(when).Abs() > time.Minute {
 		t.Errorf("時刻が違います: %s", first.Time)
 	}
 	if lines[1].Data.N != "2" || lines[2].Event != "Tick" || len(lines[3].Data.Pad) != 131072 {
@@ -247,5 +247,53 @@ api /time (t: i64) -> { s: str } {
 				t.Errorf("got %s, want %s", got, want)
 			}
 		}
+	}
+}
+
+// ログの時刻は、now() と同じ瞬間を指す。秒、分、日、年が変わるときも、前の文字が残らない。
+func TestLogTime(t *testing.T) {
+	t.Parallel()
+	needDocker(t)
+	s := startServer(t, `
+event Saw { at: Instant }
+api /now () -> { at: Instant } {
+  log Saw { at: now() }
+  log Saw { at: now() }
+  return { at: now() }
+}`, "TEST_NOW=2027-12-31T23:59:58.995Z")
+	for range 60 {
+		s.post(t, "/now", "{}")
+		time.Sleep(41 * time.Millisecond)
+	}
+	type line struct {
+		Time string
+		Data struct{ At string }
+	}
+	var times []string
+	years := map[string]bool{}
+	for _, text := range strings.Split(strings.TrimSpace(s.stdout(t)), "\n") {
+		var l line
+		if err := json.Unmarshal([]byte(text), &l); err != nil {
+			t.Fatal(err)
+		}
+		at, err := time.Parse("2006-01-02T15:04:05.000000000Z", l.Time)
+		if err != nil || at.Format("2006-01-02T15:04:05.000Z") != l.Data.At {
+			t.Fatalf("時刻が違います: %s", text)
+		}
+		years[l.Time[:4]] = true
+		times = append(times, l.Time)
+	}
+	if len(times) != 120 || !years["2027"] || !years["2028"] {
+		t.Fatalf("%d 行、年 %v", len(times), years)
+	}
+	tails := map[string]bool{}
+	for i := 0; i < len(times); i += 2 {
+		if times[i] != times[i+1] || i > 0 && times[i] <= times[i-1] {
+			t.Errorf("1 つのリクエストの中で時刻が変わるか、次のリクエストで進んでいません: %s %s", times[i], times[i+1])
+		}
+		tails[times[i][26:29]] = true
+	}
+	if len(tails) < 20 { // ナノ秒の桁まで入っている
+		t.Errorf("最後の 3 桁が %d 通りしかありません", len(tails))
 	}
 }
