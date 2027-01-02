@@ -208,6 +208,7 @@ type Local struct {
 	Mut    bool
 	Weight int  // 使われる回数の目安。ループの中ほど大きい
 	Owned  bool // 中身を他の変数と共有していないか
+	Direct bool // 中身が JSON の文字か。return にそのまま置くことしかできない
 }
 
 // ---- 文: 何かを実行するもの ----
@@ -328,6 +329,7 @@ type (
 		Event  bool   // log Name { ... } か。Name はイベントの名前
 		Else   string // 後ろに付いた else fail Name の Name。なければ空
 		Shared bool   // 返すのが、他と共有しているデータか
+		Direct bool   // 読んだ行を、構造体に組み立てず、JSON の文字のまま返すか (internal/server/direct.go)
 		Table  *Table // テーブルの操作なら、そのテーブル。check が埋める
 		Func   *Func  // 組み込み関数なら nil。check が埋める
 	}

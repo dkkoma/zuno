@@ -1176,7 +1176,7 @@ func (g *gen) call(x *syntax.Call) {
 		return
 	}
 	if x.Func != nil {
-		g.callFn(x.Name, x.Args...)
+		g.callFn(x.Func.Name, x.Args...)
 		return
 	}
 	switch x.Name {

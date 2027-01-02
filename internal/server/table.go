@@ -137,6 +137,10 @@ const maxArgs = 17
 
 // collect は、プログラムが使うテーブルの操作を調べる。使うものの関数だけを作る。
 func (g *generator) collect(file *syntax.File) {
+	tables := map[string]*syntax.Table{}
+	for _, t := range file.Tables {
+		tables[t.Name] = t
+	}
 	visit := func(call *syntax.Call) {
 		if !call.Method {
 			return
@@ -146,6 +150,11 @@ func (g *generator) collect(file *syntax.File) {
 				g.used[n.Name] = map[string]int{}
 			}
 			g.used[n.Name][call.Name] |= 1 << (len(call.Args) - 1)
+			if t := tables[n.Name]; t != nil {
+				if q := t.Query(call.Name, len(call.Args)-1); q != nil {
+					map[bool]map[string]bool{true: g.texts, false: g.rows}[call.Direct][q.Func] = true
+				}
+			}
 		}
 	}
 	for _, fn := range file.Funcs {
@@ -254,6 +263,13 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		put(" FOR UPDATE")
 	}
 	g.p("}")
+
+	if g.texts[q.Func] {
+		g.takeDirect(t, q, known, with(params), with(args))
+	}
+	if !g.rows[q.Func] {
+		return
+	}
 
 	fill := func(indent string) {
 		for _, f := range t.Fields {
@@ -394,7 +410,9 @@ func (g *generator) table(id int, t *syntax.Table) {
 	}
 	lockOr := g.used[t.Name]["lock_or"] != 0
 	if lockOr && g.used[t.Name]["lock"]>>t.Keys&1 == 0 {
-		queries = append(queries, t.Query("lock", t.Keys))
+		q := t.Query("lock", t.Keys)
+		g.rows[q.Func] = true
+		queries = append(queries, q)
 	}
 	sort.Slice(queries, func(i, j int) bool { return queries[i].Func < queries[j].Func })
 	for _, q := range queries {

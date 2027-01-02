@@ -217,10 +217,18 @@ func (c *checker) readAll(x *syntax.Call, table *syntax.Table, query *syntax.Que
 // tableFunc は、呼び出しの相手を、生成した関数 name に決める。
 func (c *checker) tableFunc(x *syntax.Call, name string, args []syntax.Expr) error {
 	x.Name, x.Args = name, args
-	if x.Func = c.funcs[name]; x.Func == nil {
+	if x.Func = c.target(x); x.Func == nil {
 		return syntax.Errorf(x.Pos, "table と master は、api のあるプログラムでだけ使えます")
 	}
 	return nil
+}
+
+// target は、テーブルの操作 x が呼ぶ関数。JSON のまま返す読み取りは、名前が rt_direct_ で始まる。
+func (c *checker) target(x *syntax.Call) *syntax.Func {
+	if x.Direct {
+		return c.funcs[strings.Replace(x.Name, "rt_", "rt_direct_", 1)]
+	}
+	return c.funcs[x.Name]
 }
 
 func span(least, most int) string {

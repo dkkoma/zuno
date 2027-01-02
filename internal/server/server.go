@@ -24,6 +24,8 @@ type generator struct {
 	zones   []string                  // 使うタイムゾーン
 	db      []int                     // データベースを使う api の番号
 	used    map[string]map[string]int // テーブルの名前 -> 使っている操作 -> 引数の数のビット
+	texts   map[string]bool           // JSON のまま返す読み取りに使う関数の名前
+	rows    map[string]bool           // 構造体に組み立てる読み取りに使う関数の名前
 }
 
 // Generate は、file の api を関数に変え、残りの処理を zuno のコードとして返す。
@@ -34,11 +36,17 @@ func Generate(file *syntax.File) (string, error) {
 		readers: map[string]int{},
 		writers: map[string]int{},
 		used:    map[string]map[string]int{},
+		texts:   map[string]bool{},
+		rows:    map[string]bool{},
 	}
-	g.collect(file)
 	for _, s := range file.Structs {
 		g.structs[s.Name] = s
 	}
+	direct := make([]map[string]bool, len(file.APIs))
+	for i, api := range file.APIs {
+		direct[i] = g.direct(api)
+	}
+	g.collect(file)
 	for _, e := range file.Events {
 		for _, f := range e.Fields {
 			g.nameRecords(f.Expr)
@@ -92,7 +100,7 @@ func Generate(file *syntax.File) (string, error) {
 			Params: params, Result: api.Result, Body: api.Body, Sys: api.Sys,
 		})
 		db, tx := reach.api(api)
-		g.endpoint(i, api, db, tx)
+		g.endpoint(i, api, db, tx, direct[i])
 		if db {
 			g.db = append(g.db, i)
 		}
@@ -231,8 +239,8 @@ func (g *generator) known(t *syntax.TypeExpr) error {
 }
 
 // endpoint は、api 1 つ分の「読む -> 呼ぶ -> 書く」を作る。
-// db と tx は reach.api の結果。
-func (g *generator) endpoint(i int, api *syntax.API, db, tx bool) {
+// db と tx は reach.api の結果。direct は、結果のうち、もう JSON になっている項目。
+func (g *generator) endpoint(i int, api *syntax.API, db, tx bool, direct map[string]bool) {
 	params := &syntax.Struct{Pos: api.Pos, Name: fmt.Sprintf("RtParams%d", i), Fields: api.Params}
 	g.structs[params.Name] = params
 	g.file.Structs = append(g.file.Structs, params)
@@ -271,7 +279,7 @@ func (g *generator) endpoint(i int, api *syntax.API, db, tx bool) {
 		g.p("  %s", call)
 	} else {
 		g.p("  let r = %s", call)
-		reply = g.write(api.Result, "r", false)
+		reply = g.writeResult(i, api.Result, direct)
 	}
 	if db {
 		g.p("  rt_db_reply()")
@@ -641,38 +649,59 @@ func (g *generator) writer(n int, t *syntax.TypeExpr, raw bool) {
 		return
 	}
 
+	g.record(g.structs[t.Name].Fields, nil, raw)
+}
+
+// record は、構造体 v を書く。direct は、もう JSON になっている項目 (direct.go)。
+func (g *generator) record(fields []*syntax.Field, direct map[string]bool, raw bool) {
 	// 項目名と記号は、あらかじめつなげておき、8 バイトずつ整数として書く。
-	fields := g.structs[t.Name].Fields
 	texts := recordTexts(fields)
-	// rest[i] は、texts[i] から、次の文字列かリストの手前までの長さ。
-	rest := make([]int, len(texts))
-	for i := len(texts) - 1; i >= 0; i-- {
-		rest[i] = len(texts[i])
-		if i == len(fields) {
-			rest[i] += scratch
-		} else if size, ok := g.fixed(fields[i].Expr); ok {
-			rest[i] += size + rest[i+1]
-		} else {
-			rest[i] += scratch
+	rest := roomFor(texts, func(i int) (int, bool) {
+		if direct[fields[i].Name] {
+			return 0, false
 		}
-	}
+		return g.fixed(fields[i].Expr)
+	})
 	if !raw {
 		g.p("  rt_room(%d)", rest[0])
 	}
 	for i, text := range texts {
-		g.p("  let p%d = rt_out", i)
-		for off := 0; off < len(text); off += 8 {
-			var word uint64
-			for k, c := range []byte(text[off:min(off+8, len(text))]) {
-				word |= uint64(c) << (8 * k)
-			}
-			g.p("  store64(p%d + %d, %d)", i, off, int64(word))
-		}
-		g.p("  rt_out = p%d + %d", i, len(text))
-		if i < len(fields) {
+		g.text("  ", i, text)
+		switch {
+		case i == len(fields):
+		case direct[fields[i].Name]:
+			g.p("  rt_put_text(address(v.%s), %d)", fields[i].Name, rest[i+1])
+		default:
 			g.part("  ", fields[i].Expr, "v."+fields[i].Name, rest[i+1])
 		}
 	}
+}
+
+// roomFor の i 番目は、texts[i] から、次の長さの決まらない項目の手前までの長さ。
+func roomFor(texts []string, fixed func(i int) (int, bool)) []int {
+	rest := make([]int, len(texts))
+	for i := len(texts) - 1; i >= 0; i-- {
+		rest[i] = len(texts[i]) + scratch
+		if i < len(texts)-1 {
+			if size, ok := fixed(i); ok {
+				rest[i] = len(texts[i]) + size + rest[i+1]
+			}
+		}
+	}
+	return rest
+}
+
+// text は、決まった文字 i を、8 バイトずつ整数として書く。
+func (g *generator) text(indent string, i int, text string) {
+	g.p("%slet p%d = rt_out", indent, i)
+	for off := 0; off < len(text); off += 8 {
+		var word uint64
+		for k, c := range []byte(text[off:min(off+8, len(text))]) {
+			word |= uint64(c) << (8 * k)
+		}
+		g.p("%sstore64(p%d + %d, %d)", indent, i, off, int64(word))
+	}
+	g.p("%srt_out = p%d + %d", indent, i, len(text))
 }
 
 // recordTexts は、構造体の JSON のうち、値の前後に置く決まった文字。

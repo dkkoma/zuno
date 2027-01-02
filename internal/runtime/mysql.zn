@@ -769,6 +769,107 @@ fn rt_db_str() -> str {
   return make_str(p, s.len)
 }
 
+// ---- 行を、構造体に組み立てずに JSON にする (internal/server/direct.go) ----
+//
+// JSON にしたものは、長さ (8 バイト) と文字の並び。メモリの空いている所に直接書く。
+
+// p から書いた文字の、終わりを決める。
+fn rt_text_end(p: i64, end: i64) {
+  store64(p, end - p - 8)
+  rt_arena = (end + 7) & -8
+}
+
+// JSON にしたものを、応答に書く。その後に rest バイトの空きがあることも確かめる。
+fn rt_put_text(p: i64, rest: i64) {
+  let size = load64(p)
+  if size + rest > rt_out_end - rt_out { rt_room(size + rest) }
+  copy(rt_out, p + 8, size)
+  rt_out = rt_out + size
+}
+
+// どの行でも同じ値を、1 回だけ文字にする。
+fn rt_text_i64(n: i64) -> str {
+  let out = rt_out
+  let p = alloc(64)
+  rt_out = p
+  rt_raw_i64(n)
+  let size = rt_out - p
+  rt_out = out
+  return make_str(p, size)
+}
+fn rt_text_i32(n: i64) -> str {
+  let out = rt_out
+  let p = alloc(64)
+  rt_out = p
+  rt_raw_i32(n)
+  let size = rt_out - p
+  rt_out = out
+  return make_str(p, size)
+}
+
+// 24 バイトまでの文字を書く。
+fn rt_raw_text(s: str) {
+  let q = rt_out
+  let p = str_ptr(s)
+  store64(q, load64(p))
+  store64(q + 8, load64(p + 8))
+  store64(q + 16, load64(p + 16))
+  rt_out = q + s.len
+}
+
+// 1 から 8 個の文字に、数字でないものがあれば 0 以外を返す。
+fn rt_not_digits_in(chars: i64, n: i64) -> i64 {
+  // 数字なら 0 から 9 になる。関係ない上のバイトは、ずらして捨てる。
+  let x = shift_left(chars ^ 0x3030303030303030, wrap_mul(wrap_sub(8, n), 8) & 63)
+  return (x | wrap_add(x, 0x0606060606060606)) & -0x0f0f0f0f0f0f0f10
+}
+
+// 届いた整数を、数に直さずに写す。JSON として正しい形でなければ、数に直して確かめるほうへ回す。
+fn rt_db_raw_i32() {
+  let p = rt_row
+  let n = load8(p)
+  let chars = load64(p + 1)
+  // 10 桁以上は i32 に入らないかもしれない。負の数と、0 で始まるものも、まれなので任せる。
+  if n == 0 || n > 8 || rt_not_digits_in(chars, n) != 0 || n > 1 && chars & 255 == '0' {
+    rt_raw_i32(rt_db_i32())
+    return
+  }
+  store64(rt_out, chars)
+  rt_out = rt_out + n
+  rt_row = p + 1 + n
+}
+
+// 19 桁までの正の整数。ID はほとんどが 19 桁なので、8 桁ずつ 3 か所を、重なりを許して調べる。
+fn rt_db_raw_i64() {
+  let p = rt_row + 1
+  let n = load8(rt_row)
+  let first = load64(p)
+  if n < 9 {
+    if n == 0 || rt_not_digits_in(first, n) != 0 || n > 1 && first & 255 == '0' {
+      rt_raw_i64(rt_db_i64())
+      return
+    }
+  } else {
+    let middle = load64(p + 8)
+    let last = load64(p + n - 8)
+    let mut bad = rt_not_digits(first) | rt_not_digits(last)
+    if n > 16 { bad = bad | rt_not_digits(middle) }
+    // 19 桁で、先頭が 9 なら、i64 に入らないかもしれない。
+    if bad != 0 || n > 19 || first & 255 == '0' || n == 19 && first & 255 == '9' {
+      rt_raw_i64(rt_db_i64())
+      return
+    }
+  }
+  let q = rt_out
+  store8(q, '"')
+  store64(q + 1, first)
+  store64(q + 9, load64(p + 8))
+  store64(q + 17, load64(p + 16))
+  store8(q + 1 + n, '"')
+  rt_out = q + n + 2
+  rt_row = p + n
+}
+
 // ---- トランザクション ----
 
 // api の処理を始める前に呼ばれる。tx は書き込みがあるか、once は idempotent か。

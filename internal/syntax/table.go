@@ -134,6 +134,15 @@ func (t *Table) Query(method string, n int) *Query {
 
 // EachCall は、文の並びに含まれる全ての関数呼び出しに、実行する順に visit を呼ぶ。
 func EachCall(stmts []Stmt, visit func(*Call)) {
+	EachExpr(stmts, func(x Expr) {
+		if call, ok := x.(*Call); ok {
+			visit(call)
+		}
+	})
+}
+
+// EachExpr は、文の並びに含まれる全ての式に、中の式を先に、実行する順に visit を呼ぶ。
+func EachExpr(stmts []Stmt, visit func(Expr)) {
 	var expr func(x Expr)
 	expr = func(x Expr) {
 		switch x := x.(type) {
@@ -146,7 +155,6 @@ func EachCall(stmts []Stmt, visit func(*Call)) {
 			for _, arg := range x.Args {
 				expr(arg)
 			}
-			visit(x)
 		case *Select:
 			expr(x.X)
 		case *Index:
@@ -165,6 +173,7 @@ func EachCall(stmts []Stmt, visit func(*Call)) {
 		case *Clone:
 			expr(x.X)
 		}
+		visit(x)
 	}
 	for _, stmt := range stmts {
 		switch s := stmt.(type) {
@@ -177,18 +186,18 @@ func EachCall(stmts []Stmt, visit func(*Call)) {
 			expr(s.Value)
 		case *If:
 			expr(s.Cond)
-			EachCall(s.Then, visit)
-			EachCall(s.Else, visit)
+			EachExpr(s.Then, visit)
+			EachExpr(s.Else, visit)
 		case *For:
 			if s.From != nil {
 				expr(s.From)
 			}
 			expr(s.X)
-			EachCall(s.Body, visit)
+			EachExpr(s.Body, visit)
 		case *While:
 			expr(s.Cond)
-			EachCall(s.Body, visit)
-			EachCall(s.Next, visit)
+			EachExpr(s.Body, visit)
+			EachExpr(s.Next, visit)
 		case *Return:
 			if s.Value != nil {
 				expr(s.Value)

@@ -369,6 +369,9 @@ func (c *checker) stmt(stmt syntax.Stmt) error {
 			return err
 		}
 		s.Local = &syntax.Local{Name: s.Name, Type: typ, Mut: s.Mut, Owned: owned}
+		if call, ok := s.Value.(*syntax.Call); ok {
+			s.Local.Direct = call.Direct
+		}
 		c.fn.Locals = append(c.fn.Locals, s.Local)
 		c.scopes[len(c.scopes)-1][s.Name] = s.Local
 		return nil

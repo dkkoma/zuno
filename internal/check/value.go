@@ -95,6 +95,9 @@ func (c *checker) clone(x *syntax.Expr) {
 	if _, ok := place(*x); !ok {
 		return
 	}
+	if n, ok := (*x).(*syntax.Name); ok && n.Local != nil && n.Local.Direct {
+		return // 中身は JSON の文字で、変更されることはない
+	}
 	if n, ok := (*x).(*syntax.Name); ok && c.returning != nil && n.Local.Owned && uses(c.returning, n.Name) == 1 {
 		return // この変数はもう使われないので、そのまま渡してよい
 	}

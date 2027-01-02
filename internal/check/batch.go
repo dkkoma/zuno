@@ -34,7 +34,7 @@ func (c *checker) batch(stmts []syntax.Stmt) []syntax.Stmt {
 				break
 			}
 			count++
-			if strings.HasPrefix(read.Func.Name, "rt_lock_or_") {
+			if strings.HasPrefix(read.Name, "rt_lock_or_") {
 				count++ // INSERT と SELECT
 			}
 			if count > maxBatch {
@@ -58,12 +58,12 @@ func (c *checker) batch(stmts []syntax.Stmt) []syntax.Stmt {
 			if aggregateRead(read) {
 				args = append(args, read.Args[len(read.Args)-1]) // 行数の上限
 			}
-			out = append(out, call(read.Pos, strings.Replace(read.Func.Name, "rt_", "rt_ask_", 1), args))
+			out = append(out, call(read.Pos, strings.Replace(read.Name, "rt_", "rt_ask_", 1), args))
 		}
 		for _, stmt := range stmts[i : i+n] {
 			_, read := readLet(stmt)
-			read.Name = strings.Replace(read.Func.Name, "rt_", "rt_take_", 1)
-			read.Func = c.funcs[read.Name]
+			read.Name = strings.Replace(read.Name, "rt_", "rt_take_", 1)
+			read.Func = c.target(read)
 			out = append(out, stmt)
 		}
 		i += n
@@ -94,7 +94,7 @@ func readLet(stmt syntax.Stmt) (*syntax.Let, *syntax.Call) {
 // readCall は、テーブルの操作のうち、行を読むものか。
 func readCall(call *syntax.Call) bool {
 	for _, method := range []string{"get", "lock", "list", "first", "last"} {
-		if strings.HasPrefix(call.Func.Name, "rt_"+method+"_") {
+		if strings.HasPrefix(call.Name, "rt_"+method+"_") {
 			return true
 		}
 	}

@@ -150,8 +150,8 @@ func readRows(call *syntax.Call) int64 {
 		return 1
 	}
 	rows := call.Type.Cap
-	if strings.HasPrefix(call.Func.Name, "rt_get_all_") || strings.HasPrefix(call.Func.Name, "rt_take_get_all_") ||
-		strings.HasPrefix(call.Func.Name, "rt_lock_all_") || strings.HasPrefix(call.Func.Name, "rt_take_lock_all_") {
+	if strings.HasPrefix(call.Name, "rt_get_all_") || strings.HasPrefix(call.Name, "rt_take_get_all_") ||
+		strings.HasPrefix(call.Name, "rt_lock_all_") || strings.HasPrefix(call.Name, "rt_take_lock_all_") {
 		rows = min(rows, call.Args[len(call.Args)-3].ExprType().Cap) // 渡した ID の数より多くは返らない
 	}
 	return rows
@@ -161,11 +161,11 @@ func readRows(call *syntax.Call) int64 {
 func (o *order) countRead(call *syntax.Call) {
 	rows, w := readRows(call), &o.now.work
 	w.reads = plus(w.reads, rows)
-	if !strings.Contains(call.Func.Name, "_lock_") {
+	if !strings.Contains(call.Name, "_lock_") {
 		return
 	}
 	n := rows
-	if strings.Contains(call.Func.Name, "_lock_or_") { // なければ作るので、いつも書くことに数える
+	if strings.Contains(call.Name, "_lock_or_") { // なければ作るので、いつも書くことに数える
 		w.writes, n = plus(w.writes, 1), 2
 	} else {
 		w.locked = plus(w.locked, rows)
@@ -177,7 +177,7 @@ func (o *order) countRead(call *syntax.Call) {
 func (o *order) countWrite(call *syntax.Call) {
 	w := &o.now.work
 	rows, fields := int64(1), call.Table.Fields
-	if strings.HasPrefix(call.Func.Name, "rt_delete_") {
+	if strings.HasPrefix(call.Name, "rt_delete_") {
 		if fields = fields[:len(call.Args)]; len(fields) < call.Table.Keys {
 			rows = Unknown
 			o.because(call.Pos, "delete_all は、key の前半が同じ行を全部消すので、行の数が決まりません")
