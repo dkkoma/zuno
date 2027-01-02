@@ -2,7 +2,9 @@ package server
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -152,7 +154,12 @@ func (g *generator) collect(file *syntax.File) {
 			g.used[n.Name][call.Name] |= 1 << (len(call.Args) - 1)
 			if t := tables[n.Name]; t != nil {
 				if q := t.Query(call.Name, len(call.Args)-1); q != nil {
-					map[bool]map[string]bool{true: g.texts, false: g.rows}[call.Direct][q.Func] = true
+					switch call.Form {
+					case "":
+						g.rows[q.Func] = true
+					case syntax.FormDirect:
+						g.texts[q.Func] = true
+					}
 				}
 			}
 		}
@@ -170,6 +177,20 @@ func (g *generator) collect(file *syntax.File) {
 // SQL を溜める ask と、結果を受け取る take に分ける。続けて読むときは、全部の ask の後に
 // take を並べると、1 往復で済む (check.batch がそう並べ替える)。
 func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
+	all := uint64(math.MaxUint64)
+	if q.Lock() {
+		all = g.locked[t.Name]
+	}
+	if g.rows[q.Func] || g.texts[q.Func] {
+		g.queryForm(id, t, q, "", all)
+	}
+	for _, form := range slices.Sorted(maps.Keys(g.cuts[q.Func])) {
+		g.queryForm(id, t, q, form, g.cuts[q.Func][form])
+	}
+}
+
+// queryForm は、使う項目が mask のときの関数を作る。form は、関数の名前に入れる読み方の種類。
+func (g *generator) queryForm(id int, t *syntax.Table, q *syntax.Query, form string, mask uint64) {
 	keys := t.Fields[:t.Keys]
 	name := strings.TrimPrefix(q.Func, "rt_")
 	lock := q.Lock()
@@ -193,8 +214,10 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		known[f] = !f.Expr.Opt && (f.Expr.Name == "i64" || f.Expr.Name == "i32")
 	}
 	size := 0
-	for _, f := range t.Fields {
-		if !known[f] {
+	unused := map[*syntax.Field]bool{}
+	for i, f := range t.Fields {
+		unused[f] = mask>>i&1 == 0
+		if !known[f] && !unused[f] {
 			columns = append(columns, quote(f.Name))
 		}
 		size += words(f) * 8
@@ -209,7 +232,7 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	if !q.One() {
 		ask = append(append([]string{}, params...), "limit: i64")
 	}
-	g.p("fn rt_ask_%s(%s) {", name, with(ask))
+	g.p("fn rt_%sask_%s(%s) {", form, name, with(ask))
 	if lock && byKey {
 		g.p("  if rt_find_%s(%s) != 0 {", t.Name, with(args))
 		g.p("    rt_lock_asked(0)")
@@ -264,16 +287,20 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	}
 	g.p("}")
 
-	if g.texts[q.Func] {
+	if form == "" && g.texts[q.Func] {
 		g.takeDirect(t, q, known, with(params), with(args))
 	}
-	if !g.rows[q.Func] {
+	if form == "" && !g.rows[q.Func] {
 		return
 	}
 
 	fill := func(indent string) {
 		for _, f := range t.Fields {
-			if known[f] {
+			if unused[f] {
+				if lock { // 保存するときに、変わっていないと分かるように、控えと同じ値にしておく
+					g.p("%sv.%s = %s", indent, f.Name, blank(f))
+				}
+			} else if known[f] {
 				g.p("%sv.%[2]s = k_%[2]s", indent, f.Name)
 			} else if f.Expr.Opt {
 				g.p("%sif rt_db_null() { v.%[2]s = none } else { v.%[2]s = rt_db_%[3]s() }", indent, f.Name, f.Expr.Name)
@@ -283,7 +310,7 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		}
 	}
 	if q.One() {
-		g.p("fn rt_take_%s(%s) -> %s {", name, with(params, "missing: str"), t.Name)
+		g.p("fn rt_%stake_%s(%s) -> %s {", form, name, with(params, "missing: str"), t.Name)
 		if lock && byKey {
 			g.p("  if !rt_lock_sent() { return at(rt_find_%s(%s)) }", t.Name, with(args))
 		}
@@ -301,14 +328,14 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 		}
 		g.p("  return v")
 		g.p("}")
-		g.p("fn rt_%s(%s) -> %s {", name, with(params, "missing: str"), t.Name)
-		g.p("  rt_ask_%s(%s)", name, with(args))
-		g.p("  return rt_take_%s(%s)", name, with(args, "missing"))
+		g.p("fn rt_%s%s(%s) -> %s {", form, name, with(params, "missing: str"), t.Name)
+		g.p("  rt_%sask_%s(%s)", form, name, with(args))
+		g.p("  return rt_%stake_%s(%s)", form, name, with(args, "missing"))
 		g.p("}")
 		return
 	}
 
-	g.p("fn rt_take_%s(%s) -> i64 {", name, with(params, "dst: i64", "limit: i64"))
+	g.p("fn rt_%stake_%s(%s) -> i64 {", form, name, with(params, "dst: i64", "limit: i64"))
 	g.p("  rt_db_query()")
 	g.p("  let mut n = 0")
 	g.p("  while rt_db_row() {")
@@ -329,9 +356,9 @@ func (g *generator) query(id int, t *syntax.Table, q *syntax.Query) {
 	g.p("  store64(dst, n)")
 	g.p("  return dst")
 	g.p("}")
-	g.p("fn rt_%s(%s) -> i64 {", name, with(params, "dst: i64", "limit: i64"))
-	g.p("  rt_ask_%s(%s)", name, with(args, "limit"))
-	g.p("  return rt_take_%s(%s)", name, with(args, "dst", "limit"))
+	g.p("fn rt_%s%s(%s) -> i64 {", form, name, with(params, "dst: i64", "limit: i64"))
+	g.p("  rt_%sask_%s(%s)", form, name, with(args, "limit"))
+	g.p("  return rt_%stake_%s(%s)", form, name, with(args, "dst", "limit"))
 	g.p("}")
 }
 
@@ -546,6 +573,19 @@ func list(fields []*syntax.Field, prefix string) string {
 		names = append(names, prefix+f.Name)
 	}
 	return strings.Join(names, ", ")
+}
+
+// blank は、項目の型の、空の値。
+func blank(f *syntax.Field) string {
+	switch {
+	case f.Expr.Opt:
+		return "none"
+	case f.Expr.Name == "str":
+		return `""`
+	case f.Expr.Name == "bool":
+		return "false"
+	}
+	return "0"
 }
 
 func words(f *syntax.Field) int {

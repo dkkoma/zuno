@@ -106,6 +106,9 @@ func File(file *syntax.File) ([]Cost, error) {
 		if err := c.funcBody(fn); err != nil {
 			return nil, err
 		}
+		if err := c.skipped(fn); err != nil {
+			return nil, err
+		}
 	}
 	if err := c.noRecursion(); err != nil {
 		return nil, err
@@ -370,7 +373,7 @@ func (c *checker) stmt(stmt syntax.Stmt) error {
 		}
 		s.Local = &syntax.Local{Name: s.Name, Type: typ, Mut: s.Mut, Owned: owned}
 		if call, ok := s.Value.(*syntax.Call); ok {
-			s.Local.Direct = call.Direct
+			s.Local.Direct = call.Form == syntax.FormDirect
 		}
 		c.fn.Locals = append(c.fn.Locals, s.Local)
 		c.scopes[len(c.scopes)-1][s.Name] = s.Local

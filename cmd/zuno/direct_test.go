@@ -69,6 +69,15 @@ api /pairs (a: i32, b: i32) -> { list: [Pair; ..3], one: Pair } {
   let one = Pair.get(a, b) else fail None
   return { list, one }
 }
+// if の中と外で、同じ名前を使う。
+api /either (owner: i64, tail: bool) -> { rows: [Row; ..2] } {
+  if tail {
+    let rows: [Row; ..2] = Row.last(owner)
+    return { rows }
+  }
+  let rows: [Row; ..2] = Row.first_after(owner, 3)
+  return { rows }
+}
 // 片方の return だけが、読んだ行でないもの。
 api /mixed (owner: i64, empty: bool) -> Page {
   let rows: [Row; ..40] = Row.list(owner)
@@ -98,6 +107,7 @@ func TestDirect(t *testing.T) {
 	// 狙った読み取りだけが、JSON のまま返す関数になっているか。
 	for name, want := range map[string]bool{
 		"rt_direct_list_Row_1": true, "rt_direct_get_Row": true, "rt_direct_take_get_all_Row": true, "rt_direct_take_last_before_Row_2": true, "rt_direct_take_list_Pair_1": true,
+		"rt_direct_last_Row_1": true, "rt_direct_first_after_Row_2": true,
 		"rt_list_Row_1": true, "rt_get_Row": true, "rt_take_get_all_Row": false, "rt_take_list_Pair_1": false, "rt_get_Wrong": false,
 	} {
 		if got := strings.Contains(prog.asm, "\nzn_"+name+":"); got != want {
@@ -182,6 +192,8 @@ func TestDirect(t *testing.T) {
 		{"/pairs", `{"a":1,"b":2}`, `200 {"list":[{"a":1,"b":-3},{"a":1,"b":1},{"a":1,"b":2}],"one":{"a":1,"b":2}}`},
 		{"/pairs", `{"a":3,"b":1}`, `500 {"error":"Internal"}`}, // 上限は 3 行
 		{"/pairs", `{"a":2,"b":5}`, `200 {"list":[{"a":2,"b":5}],"one":{"a":2,"b":5}}`},
+		{"/either", `{"owner":"1","tail":true}`, `200 {"rows":` + list(29, 28) + `}`},
+		{"/either", `{"owner":"1","tail":false}`, `200 {"rows":` + list(4, 5) + `}`},
 		{"/touch", `{"owner":"1","b":1}`, `200 {"row":` + string(page.Rows[1]) + `,"rows":` + all + `}`},
 		{"/touch", `{"owner":"1","b":1}`, `422 {"error":"Dup"}`},
 		{"/touch", `{"owner":"1","b":2}`, `200 {"row":` + string(page.Rows[1]) + `,"rows":` + all + `}`},

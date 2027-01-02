@@ -28,24 +28,27 @@ func (g *generator) direct(api *syntax.API) map[string]bool {
 		result = s.Fields
 	}
 
-	// 1. 候補: get や list の結果を入れた、変更しない変数。同じ名前の別の変数があれば、見分けるのをあきらめる。
-	lets := map[string]*syntax.Call{}
-	names := map[string]int{}
+	// 1. 候補: get や list の結果を入れた、変更しない変数。同じ名前の変数がいくつかあれば、全部がそうであるときだけ。
+	lets := map[string][]*syntax.Call{}
+	bad := map[string]bool{}
 	var returns []*syntax.Return
 	var walk func(stmts []syntax.Stmt)
 	walk = func(stmts []syntax.Stmt) {
 		for _, stmt := range stmts {
 			switch s := stmt.(type) {
 			case *syntax.Let:
-				names[s.Name]++
 				if call, ok := s.Value.(*syntax.Call); ok && !s.Mut && g.plainRead(call) != nil {
-					lets[s.Name] = call
+					lets[s.Name] = append(lets[s.Name], call)
+				} else {
+					bad[s.Name] = true
 				}
 			case *syntax.If:
 				walk(s.Then)
 				walk(s.Else)
 			case *syntax.For:
-				names[s.Name]++
+				bad[s.Name] = true
+				walk(s.Body)
+			case *syntax.While:
 				walk(s.Body)
 			case *syntax.Return:
 				returns = append(returns, s)
@@ -53,10 +56,8 @@ func (g *generator) direct(api *syntax.API) map[string]bool {
 		}
 	}
 	walk(api.Body)
-	for name := range lets {
-		if names[name] > 1 {
-			delete(lets, name)
-		}
+	for name := range bad {
+		delete(lets, name)
 	}
 
 	// 2. return { } の項目に直接置く以外の使い方をする変数を外す。
@@ -66,6 +67,7 @@ func (g *generator) direct(api *syntax.API) map[string]bool {
 			uses[n.Name]++
 		}
 	})
+	returned := map[string]bool{}
 	placed := map[string][]string{} // 結果の項目 -> 置かれる変数。変数でなければ空の名前
 	for _, r := range returns {
 		record, ok := r.Value.(*syntax.Record)
@@ -77,12 +79,13 @@ func (g *generator) direct(api *syntax.API) map[string]bool {
 			if n, ok := v.(*syntax.Name); ok {
 				name = n.Name
 				uses[name]--
+				returned[name] = true
 			}
 			placed[record.Names[i]] = append(placed[record.Names[i]], name)
 		}
 	}
 	for name := range lets {
-		if uses[name] > 0 {
+		if uses[name] > 0 || !returned[name] { // 1 回も使わないなら、行があるかだけを見ている
 			delete(lets, name)
 		}
 	}
@@ -95,7 +98,10 @@ func (g *generator) direct(api *syntax.API) map[string]bool {
 		for _, f := range result {
 			all := len(placed[f.Name]) > 0
 			for _, name := range placed[f.Name] {
-				all = all && lets[name] != nil && rowsOf(f.Expr, g.plainRead(lets[name]))
+				all = all && lets[name] != nil
+				for _, call := range lets[name] {
+					all = all && rowsOf(f.Expr, g.plainRead(call))
+				}
 			}
 			fields[f.Name] = all
 			for _, name := range placed[f.Name] {
@@ -106,8 +112,10 @@ func (g *generator) direct(api *syntax.API) map[string]bool {
 			}
 		}
 	}
-	for _, call := range lets {
-		call.Direct = true
+	for _, calls := range lets {
+		for _, call := range calls {
+			call.Form = syntax.FormDirect
+		}
 	}
 	return fields
 }

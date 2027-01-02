@@ -26,6 +26,10 @@ type generator struct {
 	used    map[string]map[string]int // テーブルの名前 -> 使っている操作 -> 引数の数のビット
 	texts   map[string]bool           // JSON のまま返す読み取りに使う関数の名前
 	rows    map[string]bool           // 構造体に組み立てる読み取りに使う関数の名前
+
+	// 使う項目 (columns.go)。テーブルの項目の順に、1 ビットずつ
+	locked map[string]uint64            // テーブルの名前 -> 確保した行の、使う項目
+	cuts   map[string]map[string]uint64 // 関数の名前 -> 読み方の種類 -> 使う項目
 }
 
 // Generate は、file の api を関数に変え、残りの処理を zuno のコードとして返す。
@@ -46,6 +50,7 @@ func Generate(file *syntax.File) (string, error) {
 	for i, api := range file.APIs {
 		direct[i] = g.direct(api)
 	}
+	g.columns(file)
 	g.collect(file)
 	for _, e := range file.Events {
 		for _, f := range e.Fields {

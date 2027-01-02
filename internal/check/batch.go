@@ -58,7 +58,11 @@ func (c *checker) batch(stmts []syntax.Stmt) []syntax.Stmt {
 			if aggregateRead(read) {
 				args = append(args, read.Args[len(read.Args)-1]) // 行数の上限
 			}
-			out = append(out, call(read.Pos, strings.Replace(read.Name, "rt_", "rt_ask_", 1), args))
+			form := read.Form
+			if form == syntax.FormDirect { // 頼む項目は、普通の読み取りと同じ
+				form = ""
+			}
+			out = append(out, call(read.Pos, strings.Replace(read.Name, "rt_", "rt_"+form+"ask_", 1), args))
 		}
 		for _, stmt := range stmts[i : i+n] {
 			_, read := readLet(stmt)

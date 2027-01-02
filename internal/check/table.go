@@ -223,12 +223,9 @@ func (c *checker) tableFunc(x *syntax.Call, name string, args []syntax.Expr) err
 	return nil
 }
 
-// target は、テーブルの操作 x が呼ぶ関数。JSON のまま返す読み取りは、名前が rt_direct_ で始まる。
+// target は、テーブルの操作 x が呼ぶ関数。読み方の種類によって、rt_direct_get_Player のように名前が変わる。
 func (c *checker) target(x *syntax.Call) *syntax.Func {
-	if x.Direct {
-		return c.funcs[strings.Replace(x.Name, "rt_", "rt_direct_", 1)]
-	}
-	return c.funcs[x.Name]
+	return c.funcs[strings.Replace(x.Name, "rt_", "rt_"+x.Form, 1)]
 }
 
 func span(least, most int) string {

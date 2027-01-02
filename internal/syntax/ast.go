@@ -280,6 +280,9 @@ type Expr interface {
 	ExprType() *Type
 }
 
+// FormDirect は、読んだ行を、構造体に組み立てず、JSON の文字のまま返す読み取り (internal/server/direct.go)。
+const FormDirect = "direct_"
+
 // Typed は全ての式に共通する部分。
 type Typed struct {
 	Pos
@@ -329,7 +332,8 @@ type (
 		Event  bool   // log Name { ... } か。Name はイベントの名前
 		Else   string // 後ろに付いた else fail Name の Name。なければ空
 		Shared bool   // 返すのが、他と共有しているデータか
-		Direct bool   // 読んだ行を、構造体に組み立てず、JSON の文字のまま返すか (internal/server/direct.go)
+		Form   string // 行を読む関数の種類。普通なら空、FormDirect か、使う項目だけを読むもの (internal/server/columns.go)
+		Skip   uint64 // 行を読む操作で、MySQL に頼まなかった項目。テーブルの項目の順に、1 ビットずつ
 		Table  *Table // テーブルの操作なら、そのテーブル。check が埋める
 		Func   *Func  // 組み込み関数なら nil。check が埋める
 	}
