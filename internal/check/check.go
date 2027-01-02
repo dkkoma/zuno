@@ -4,6 +4,7 @@ package check
 
 import (
 	"math"
+	"strconv"
 	"strings"
 
 	"zuno/internal/syntax"
@@ -94,7 +95,7 @@ func File(file *syntax.File) ([]Cost, error) {
 	c := &checker{
 		file:    file,
 		funcs:   map[string]*syntax.Func{},
-		types:   map[string]*syntax.Type{"i64": syntax.Int, "i32": syntax.I32, "bool": syntax.Bool, "str": syntax.Str, "Instant": syntax.Instant, "GameDay": syntax.GameDay},
+		types:   map[string]*syntax.Type{"i64": syntax.Int, "i32": syntax.I32, "bool": syntax.Bool, "str": syntax.Str, "id": syntax.ID, "Instant": syntax.Instant, "GameDay": syntax.GameDay},
 		tables:  map[string]*syntax.Table{},
 		consts:  map[string]*syntax.Const{},
 		globals: map[string]*syntax.Global{},
@@ -530,6 +531,24 @@ func (c *checker) convert(x *syntax.Expr, got, typ *syntax.Type) error {
 	if c.fn.Sys && isTime(got, true) && isTime(typ, true) {
 		return nil // ランタイムは、時刻を整数として計算する
 	}
+	if c.fn.Sys && got.Text() && typ.Text() {
+		return nil // id の中身を作るのは、ランタイムだけ
+	}
+	if typ == syntax.ID && got == syntax.Int {
+		if n, ok := constant(*x); ok {
+			if n < 0 {
+				return syntax.Errorf((*x).Position(), "id は 0 以上です")
+			}
+			*x = &syntax.StringLit{Typed: syntax.Typed{Pos: (*x).Position(), Type: syntax.ID}, Value: strconv.FormatInt(n, 10)}
+			return nil
+		}
+	}
+	if typ == syntax.ID && (got == syntax.Int || got == syntax.I32) {
+		return syntax.Errorf((*x).Position(), "id が必要ですが、%s です。計算した数は id にできません。元の型を id にします", got)
+	}
+	if got == syntax.ID && (typ == syntax.Int || typ == syntax.I32) {
+		return syntax.Errorf((*x).Position(), "%s が必要ですが、id です。id は計算できません。ID を入れる項目や引数なら、型を id にします", typ)
+	}
 	if got == syntax.Int && typ == syntax.I32 {
 		if lit, ok := (*x).(*syntax.IntLit); ok {
 			if lit.Value < math.MinInt32 || lit.Value > math.MaxInt32 {
@@ -544,6 +563,19 @@ func (c *checker) convert(x *syntax.Expr, got, typ *syntax.Type) error {
 		return syntax.Errorf((*x).Position(), "%s が必要ですが、値がないかもしれない %s です。x.or(値) か、let v = x else fail 名前 で取り出します", typ, got)
 	}
 	return syntax.Errorf((*x).Position(), "%s が必要ですが、%s です", typ, got)
+}
+
+// constant は、直接書いた数か定数なら、その値を返す。
+func constant(x syntax.Expr) (int64, bool) {
+	switch x := x.(type) {
+	case *syntax.IntLit:
+		return x.Value, true
+	case *syntax.Name:
+		if x.Const != nil {
+			return x.Const.Value, true
+		}
+	}
+	return 0, false
 }
 
 // expr は式の型を決めて、構文木に書き込む。
@@ -704,6 +736,12 @@ func (c *checker) binary(x *syntax.Binary) error {
 	}
 	if isTime(left, false) {
 		return c.timeBinary(x, left)
+	}
+	if left == syntax.ID {
+		if x.Op != "==" && x.Op != "!=" {
+			return syntax.Errorf(x.Pos, "id に %s は使えません。できるのは == と != だけです", x.Op)
+		}
+		return c.want(&x.Y, left)
 	}
 	switch x.Op {
 	case "==", "!=", "+":

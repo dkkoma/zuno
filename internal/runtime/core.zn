@@ -126,6 +126,18 @@ fn to_str(n: i64) -> str {
   return make_str(start, end - start)
 }
 
+// ---- id ----
+//
+// id の中身は、数字だけの文字。0 から i64 の最大までで、余分な 0 は前に付かない。
+// だから、同じ ID なら文字も同じで、検査をせずに JSON や SQL に書ける。
+// 後ろに 24 バイト読める場所に置く (rt_raw_text が、長さを調べずに写すため)。
+
+fn rt_make_id(n: i64) -> id {
+  let end = alloc(48) + 24
+  let start = rt_format_u63(end, n, str_ptr(rt_digits()))
+  return make_str(start, end - start)
+}
+
 fn rt_concat(a: str, b: str) -> str {
   let p = alloc(a.len + b.len)
   copy(p, str_ptr(a), a.len)
@@ -196,10 +208,10 @@ fn random(n: i64) -> i64 {
 }
 
 // 新しい ID。重なることは、まず起きない (1 億個作っても、重なりがある確率は 0.1% 未満)。
-fn new_id() -> i64 {
+fn new_id() -> id {
   while true {
     let v = rt_random64() & 0x7fffffffffffffff
-    if v != 0 { return v }
+    if v != 0 { return rt_make_id(v) }
   }
 }
 

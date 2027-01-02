@@ -175,13 +175,13 @@ func (g *generator) takeDirect(t *syntax.Table, q *syntax.Query, known map[*synt
 			f := t.Fields[i]
 			value := func(indent string) {
 				switch {
-				case known[f] && !q.One():
+				case known[f] && !q.One() && f.Expr.Name != "id":
 					g.p("%srt_raw_text(t_%s)", indent, f.Name)
 				case known[f]:
 					g.p("%srt_raw_%s(k_%s)", indent, f.Expr.Name, f.Name)
 				case f.Expr.Name == "str":
 					g.p("%srt_put_str_then(rt_db_field(), %d)", indent, rest[i+1]+2)
-				case f.Expr.Name == "i64" || f.Expr.Name == "i32":
+				case f.Expr.Name == "i64" || f.Expr.Name == "i32" || f.Expr.Name == "id":
 					g.p("%srt_db_raw_%s()", indent, f.Expr.Name)
 				default:
 					g.p("%srt_raw_%[2]s(rt_db_%[2]s())", indent, f.Expr.Name)
@@ -229,7 +229,7 @@ func (g *generator) takeDirect(t *syntax.Table, q *syntax.Query, known map[*synt
 	g.p("fn rt_direct_take_%s(%s%sdst: i64, limit: i64) -> i64 {", name, params, sep)
 	g.p("  rt_db_query()")
 	for _, f := range t.Fields {
-		if known[f] {
+		if known[f] && f.Expr.Name != "id" { // id は、もう文字になっている
 			g.p("  let t_%s = rt_text_%s(k_%s)", f.Name, f.Expr.Name, f.Name)
 		}
 	}

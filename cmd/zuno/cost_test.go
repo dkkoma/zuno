@@ -14,6 +14,7 @@ func TestCost(t *testing.T) {
 table A { id: i64 key, n: i32, next: i64 }
 table B { a: i64 key, b: i64 key, n: i32 }
 table Long { id: i64 key, body: str(16000) }
+table U { id: id key, n: i32 }
 master M { id: i32 key, n: i32 }
 fn add(id: i64) { B.add({ a: id, b: 1, n: 1 }) }
 fn many(id: i64, n: i64) { for i in 0..n { B.add({ a: id, b: i, n: 1 }) } }
@@ -58,7 +59,7 @@ fn first(id: i64) {
 		{"まとめて消す", api, "B.delete_all(id)", "1 0 ? 行の数が決まりません"},
 		{"文が多いと、途中で送る", api, "for i in 0..2500 { B.delete(1, i) }", "3 0 2500"},
 		{"長いと、途中で送る", api, "for i in 0..10 { Long.insert({ id: i, body: \"\" }) }", "2 0 10"},
-		{"冪等の記録", "api /a () auth id idempotent {\n", "let mut a = A.lock(id) else fail No\na.n = 1", "2 1 2"},
+		{"冪等の記録", "api /a () auth id idempotent {\n", "let mut u = U.lock(id) else fail No\nu.n = 1", "2 1 2"},
 		{"冪等の記録だけ", "api /a () auth id idempotent {\n", "", "1 0 1"},
 		{"マスターデータ", api, "let one = M.get(1) else fail No\nfor x in M.all() { print(x.n) }", "0 0 0"},
 	}
@@ -93,7 +94,7 @@ table Row { id: i64 key
 table Long { id: i64 key
   body: str(16000) }
 struct Nothing { }
-api /token (id: i64) -> { token: str } { return { token: issue_token(id, 1h) } }
+api /token (id: id) -> { token: str } { return { token: issue_token(id, 1h) } }
 api /none () { }
 api /rows () -> { one: Row, rows: [Row; ..5], n: i32, none: Nothing } {
   let one = Row.get(-9000000000000000001) else fail No

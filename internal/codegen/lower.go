@@ -388,7 +388,7 @@ func (t *timeline) expr(x syntax.Expr) {
 		if _, ok := x.(*syntax.Clone); ok {
 			t.call()
 		}
-		if b, ok := x.(*syntax.Binary); ok && b.X.ExprType() == syntax.Str {
+		if b, ok := x.(*syntax.Binary); ok && b.X.ExprType().Text() {
 			t.call()
 		}
 	}

@@ -21,8 +21,8 @@ import (
 const authSource = `
 event Seen { }
 api /ping () { }
-api /login (id: i64, seconds: i64) -> { token: str } { return { token: issue_token(id, seconds) } }
-api /me (x: i32) -> { id: i64, x: i32 } auth player_id {
+api /login (id: id, seconds: i64) -> { token: str } { return { token: issue_token(id, seconds) } }
+api /me (x: i32) -> { id: id, x: i32 } auth player_id {
   log Seen { }
   return { id: player_id, x }
 }
@@ -74,7 +74,7 @@ func TestAuth(t *testing.T) {
 	later := time.Now().Add(time.Hour)
 
 	// zuno が作ったトークンは、Go で作ったものと同じになる。
-	for _, id := range []int64{0, 1, -1, 12345678901, math.MaxInt64, math.MinInt64} {
+	for _, id := range []int64{0, 1, 99999999, 100000000, 12345678901, math.MaxInt64} {
 		body, _ := json.Marshal(map[string]int64{"id": id, "seconds": 3600})
 		_, out := s.post(t, "/login", string(body))
 		var got struct{ Token string }
@@ -119,6 +119,7 @@ func TestAuth(t *testing.T) {
 		{"ない番号の鍵", "Bearer " + encode(makeToken(keyA, 8, 42, later)), `{"x":1}`, 401, unauthorized},
 		{"番号と鍵の食い違い", "Bearer " + encode(makeToken(keyA, 0, 42, later)), `{"x":1}`, 401, unauthorized},
 		{"全部 0 の鍵", "Bearer " + encode(makeToken(strings.Repeat("0", 64), 8, 42, later)), `{"x":1}`, 401, unauthorized},
+		{"負の番号", "Bearer " + encode(makeToken(keyA, 7, -1, later)), `{"x":1}`, 401, unauthorized},
 		{"全部 0", "Bearer " + strings.Repeat("A", 64), `{"x":1}`, 401, unauthorized},
 		{"全部 1", "Bearer " + strings.Repeat("_", 64), `{"x":1}`, 401, unauthorized},
 	}

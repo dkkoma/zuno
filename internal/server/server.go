@@ -218,7 +218,7 @@ func (g *generator) known(t *syntax.TypeExpr) error {
 			return visit(t.Elem, path)
 		}
 		switch t.Name {
-		case "i64", "i32", "bool", "str", "Instant", "GameDay":
+		case "i64", "i32", "id", "bool", "str", "Instant", "GameDay":
 			return nil
 		}
 		s := g.structs[t.Name]
@@ -380,7 +380,7 @@ func (g *generator) read(t *syntax.TypeExpr) string {
 		return fmt.Sprintf("rt_read_%d()", g.readers[key])
 	}
 	switch t.Name {
-	case "i64", "i32", "bool", "str", "Instant", "GameDay":
+	case "i64", "i32", "id", "bool", "str", "Instant", "GameDay":
 		switch {
 		case t.Range:
 			return fmt.Sprintf("rt_json_%s_in(%d, %d)", t.Name, t.Min, t.Max)
@@ -573,7 +573,7 @@ func (g *generator) fixed(t *syntax.TypeExpr) (size int, ok bool) {
 func (g *generator) write(t *syntax.TypeExpr, value string, raw bool) string {
 	if !t.Opt {
 		switch t.Name {
-		case "i64", "i32", "bool", "Instant", "GameDay":
+		case "i64", "i32", "id", "bool", "Instant", "GameDay":
 			if !raw {
 				panic("server: 空きを調べていません")
 			}

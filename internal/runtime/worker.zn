@@ -57,7 +57,7 @@ struct RtWorker {
   out: i64
   out_end: i64
   log: i64
-  player: i64
+  player: id
   has_player: bool
 
   // 処理中のリクエスト

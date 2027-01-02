@@ -11,32 +11,32 @@ import (
 )
 
 const batchSource = `
-table Player { id: i64 key
+table Player { id: id key
   gems: i32
-  next: i64 }
-table Item { player_id: i64 key
+  next: id }
+table Item { player_id: id key
   item_id: i32 key
   count: i32 }
-table Mark { id: i64 key }
+table Mark { id: id key }
 
-api /login (id: i64) -> { token: str } { return { token: issue_token(id, 3600) } }
-api /me () -> { id: i64 } auth id { return { id } }
+api /login (id: id) -> { token: str } { return { token: issue_token(id, 3600) } }
+api /me () -> { id: id } auth id { return { id } }
 
 // 続けて読む。1 つ目がないとき、2 つ目がないとき、途中で失敗した後も、同じ接続を使い続けられる。
-api /three (a: i64, b: i64) -> { first: Player, second: Player, items: [Item; ..3] } {
+api /three (a: id, b: id) -> { first: Player, second: Player, items: [Item; ..3] } {
   let first = Player.get(a) else fail NoFirst
   let second = Player.get(b) else fail NoSecond
   let items: [Item; ..3] = Item.list(a)
   return { first, second, items }
 }
 // 前の結果を使うので、まとめられない。
-api /follow (id: i64) -> { second: Player } {
+api /follow (id: id) -> { second: Player } {
   let first = Player.get(id) else fail NoFirst
   let second = Player.get(first.next) else fail NoSecond
   return { second }
 }
 // 同じ行を 2 回確保しても、別のテーブルと混ぜても、1 往復にまとまり、変更は全部残る。
-api /locks (a: i64, b: i64) -> { a: i32, b: i32, count: i32 } {
+api /locks (a: id, b: id) -> { a: i32, b: i32, count: i32 } {
   let mut x = Player.lock(a) else fail NoFirst
   let mut item = Item.lock(a, 1) else fail NoItem
   let mut y = Player.lock(b) else fail NoSecond
@@ -47,19 +47,19 @@ api /locks (a: i64, b: i64) -> { a: i32, b: i32, count: i32 } {
   require seen.gems < x.gems else fail Broken
   return { a: x.gems, b: y.gems, count: item.count }
 }
-api /write (id: i64, n: i32) {
+api /write (id: id, n: i32) {
   for i in 0..n {
     Item.add({ player_id: id, item_id: i / 2, count: 1 })
   }
 }
-api /read (id: i64) -> { one: Item, all: [Item; ..100], marks: [Mark; ..3] } {
+api /read (id: id) -> { one: Item, all: [Item; ..100], marks: [Mark; ..3] } {
   let one = Item.get(id, 0) else fail Broken
   let all: [Item; ..100] = Item.list(id)
   let marks: [Mark; ..3] = Mark.list(id)
   return { one, all, marks }
 }
 // 続けて insert する。どれが重複しても、正しい名前で失敗する。
-api /marks (a: i64, b: i64, c: i64) {
+api /marks (a: id, b: id, c: id) {
   Mark.insert({ id: a }) else fail First
   Mark.insert({ id: b }) else fail Second
   Mark.insert({ id: c }) else fail Second

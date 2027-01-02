@@ -76,7 +76,7 @@ func Schema(file *syntax.File) string {
 		}
 		var lines, keys []string
 		for _, f := range t.Fields {
-			typ := map[string]string{"i64": "BIGINT", "i32": "INT", "bool": "BOOLEAN", "Instant": "DATETIME(3)", "GameDay": "DATE"}[f.Expr.Name]
+			typ := map[string]string{"i64": "BIGINT", "id": "BIGINT", "i32": "INT", "bool": "BOOLEAN", "Instant": "DATETIME(3)", "GameDay": "DATE"}[f.Expr.Name]
 			if f.Expr.Name == "str" {
 				typ = fmt.Sprintf("VARCHAR(%d)", f.Expr.Cap)
 			}
@@ -211,7 +211,7 @@ func (g *generator) queryForm(id int, t *syntax.Table, q *syntax.Query, form str
 	// 文字列は、比べ方の決まりによって違う文字が等しくなりうるので、対象にしない。
 	known := map[*syntax.Field]bool{}
 	for _, f := range q.Same {
-		known[f] = !f.Expr.Opt && (f.Expr.Name == "i64" || f.Expr.Name == "i32")
+		known[f] = !f.Expr.Opt && (f.Expr.Name == "i64" || f.Expr.Name == "i32" || f.Expr.Name == "id")
 	}
 	size := 0
 	unused := map[*syntax.Field]bool{}
@@ -251,8 +251,8 @@ func (g *generator) queryForm(id int, t *syntax.Table, q *syntax.Query, form str
 			g.p("    rt_room(%d)", scratch)
 			g.p("    if i > 0 { rt_raw(\",\") }")
 			switch at := fmt.Sprintf("k_%s + 8 + i * %d", f.Name, words(f)*8); f.Expr.Name {
-			case "str":
-				g.p("    rt_sql_str(make_str(load64(%[1]s), load64(%[1]s + 8)))", at)
+			case "str", "id":
+				g.p("    rt_sql_%[2]s(make_str(load64(%[1]s), load64(%[1]s + 8)))", at, f.Expr.Name)
 			case "bool":
 				g.p("    rt_sql_bool(load64(%s) != 0)", at)
 			default:
@@ -589,7 +589,7 @@ func blank(f *syntax.Field) string {
 }
 
 func words(f *syntax.Field) int {
-	if f.Expr.Name == "str" {
+	if f.Expr.Name == "str" || f.Expr.Name == "id" {
 		return 2
 	}
 	return 1

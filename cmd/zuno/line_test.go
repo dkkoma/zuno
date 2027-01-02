@@ -18,11 +18,11 @@ import (
 
 const lineSource = `
 table Player {
-  id: i64 key
+  id: id key
   count: i32
 }
 api /join () auth id { Player.insert({ id, count: 0 }) }
-api /hit (word: str(100)) -> { id: i64, word: str, count: i32 } auth id idempotent {
+api /hit (word: str(100)) -> { id: id, word: str, count: i32 } auth id idempotent {
   let mut p = Player.lock(id) else fail NotJoined
   p.count = p.count + 1
   return { id, word, count: p.count }

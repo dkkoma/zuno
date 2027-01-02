@@ -175,7 +175,8 @@ fn rt_log_begin(head: str) {
   rt_out = rt_out + 30
   if rt_has_player {
     rt_put("\",\"player\":")
-    rt_put_i64(rt_player)
+    rt_room(64)
+    rt_raw_id(rt_player)
     rt_put(",\"data\":")
   } else {
     rt_put("\",\"data\":")

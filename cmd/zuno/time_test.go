@@ -343,8 +343,8 @@ api /wait (id: i64) -> { before: Instant, after: Instant, today: GameDay } {
 func TestTimeID(t *testing.T) {
 	t.Parallel()
 	needDocker(t)
-	s := startServer(t, `api /ids () -> { ids: [i64; ..1000], now: Instant } {
-  let mut ids: [i64; ..1000] = []
+	s := startServer(t, `api /ids () -> { ids: [id; ..1000], now: Instant } {
+  let mut ids: [id; ..1000] = []
   for _ in 0..1000 { ids.push(new_time_id()) }
   return { ids, now: now() }
 }`)

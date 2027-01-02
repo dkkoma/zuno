@@ -131,7 +131,7 @@ func (p *parser) topLevel(file *File) error {
 			if err != nil {
 				return err
 			}
-			api.Auth = &Field{Pos: name.pos, Name: name.text, Expr: &TypeExpr{Pos: name.pos, Name: "i64"}}
+			api.Auth = &Field{Pos: name.pos, Name: name.text, Expr: &TypeExpr{Pos: name.pos, Name: "id"}}
 		}
 		if once := p.cur(); once.kind == tokIdent && once.text == "idempotent" {
 			p.i++

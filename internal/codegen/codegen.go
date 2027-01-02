@@ -109,6 +109,7 @@ func LinuxAMD64(file *syntax.File) (string, error) {
 	}
 	return startup + text.String() +
 		"\n.section .rodata\n" + g.data.String() +
+		".zero 32\n" + // 短い文字列を写すとき、24 バイトまとめて読むことがある (rt_raw_text)
 		"\n.section .bss\n.balign 8\n" + bss.String() +
 		"\n.section .note.GNU-stack,\"\",@progbits\n", nil // スタック上のコード実行を禁止する
 }
@@ -569,7 +570,7 @@ func (g *gen) jump(x syntax.Expr, label string, when bool) {
 			}
 			return
 		}
-		if x.X.ExprType() != syntax.Str {
+		if !x.X.ExprType().Text() {
 			g.compare(x)
 			op := x.Op
 			if !when {
@@ -634,7 +635,7 @@ func (g *gen) stable(x syntax.Expr) (string, bool) {
 			return g.locs[x.Local][0], true
 		}
 	case *syntax.Select: // 文字列の変数の .len
-		if n, ok := x.X.(*syntax.Name); ok && x.Field == nil && n.Local != nil && n.Type == syntax.Str {
+		if n, ok := x.X.(*syntax.Name); ok && x.Field == nil && n.Local != nil && n.Type.Text() {
 			return g.locs[n.Local][1], true
 		}
 	}
@@ -728,7 +729,7 @@ func (g *gen) expr(expr syntax.Expr) {
 		switch {
 		case x.Field != nil:
 			g.load(base, x.Field.Offset, x.Type.Words() == 2)
-		case x.X.ExprType() == syntax.Str:
+		case x.X.ExprType().Text():
 			g.op("mov rax, rdx")
 		default:
 			g.op("mov rax, [%s]", base) // リストの先頭に要素数がある
@@ -736,7 +737,7 @@ func (g *gen) expr(expr syntax.Expr) {
 
 	case *syntax.Index:
 		g.element(x)
-		if x.X.ExprType() == syntax.Str {
+		if x.X.ExprType().Text() {
 			g.op("movzx eax, byte ptr [rcx]")
 		} else {
 			g.load("rcx", 0, x.Type.Words() == 2)
@@ -821,7 +822,7 @@ func (g *gen) allocList(t *syntax.Type) { g.alloc(8 + int(t.Cap)*t.Elem.Words()*
 
 // element は、x[i] の場所を rcx に入れる。範囲外なら実行時エラー。
 func (g *gen) element(x *syntax.Index) {
-	isStr := x.X.ExprType() == syntax.Str
+	isStr := x.X.ExprType().Text()
 	outside := ""
 	if !x.Safe {
 		outside = g.trap(x.Pos, "添字が範囲の外です")
@@ -909,7 +910,7 @@ func (g *gen) binary(x *syntax.Binary) {
 		g.place(end)
 
 	case "==", "!=", "<", "<=", ">", ">=":
-		if x.X.ExprType() == syntax.Str {
+		if x.X.ExprType().Text() {
 			g.callFn("rt_str_eq", x.X, x.Y)
 			if x.Op == "!=" {
 				g.op("xor eax, 1")
@@ -1056,7 +1057,7 @@ func (g *gen) push(x syntax.Expr) {
 	}
 	g.expr(x)
 	g.op("push rax")
-	if x.ExprType() == syntax.Str {
+	if x.ExprType().Words() == 2 {
 		g.op("push rdx")
 	}
 }
@@ -1182,7 +1183,7 @@ func (g *gen) call(x *syntax.Call) {
 	switch x.Name {
 	case "print":
 		switch x.Args[0].ExprType() {
-		case syntax.Str:
+		case syntax.Str, syntax.ID:
 			g.callFn("rt_print_str", x.Args[0])
 		case syntax.Bool:
 			g.callFn("rt_print_bool", x.Args[0])

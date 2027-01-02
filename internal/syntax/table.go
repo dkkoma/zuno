@@ -30,16 +30,16 @@ func (t *Table) check() error {
 			return Errorf(f.Expr.Pos, "key や index にする文字列は 255 文字までです")
 		}
 		switch f.Expr.Name {
-		case "i64", "i32", "bool", "str", "Instant", "GameDay":
+		case "i64", "i32", "id", "bool", "str", "Instant", "GameDay":
 		default:
-			return Errorf(f.Expr.Pos, "テーブルの項目に使えるのは i64、i32、bool、str(文字数)、Instant、GameDay だけです")
+			return Errorf(f.Expr.Pos, "テーブルの項目に使えるのは i64、i32、id、bool、str(文字数)、Instant、GameDay だけです")
 		}
 		if len(f.Name) > 64 {
 			return Errorf(f.Pos, "MySQL では、項目の名前は 64 文字までです")
 		}
 	}
 	if t.Keys == 0 {
-		return Errorf(t.Pos, "%s には、行を見分ける key が必要です。id: i64 key のように書きます", map[bool]string{true: "master", false: "table"}[t.Master])
+		return Errorf(t.Pos, "%s には、行を見分ける key が必要です。id: id key のように書きます", map[bool]string{true: "master", false: "table"}[t.Master])
 	}
 	if len(t.Name) > 64 {
 		return Errorf(t.Pos, "MySQL では、テーブルの名前は 64 文字までです")

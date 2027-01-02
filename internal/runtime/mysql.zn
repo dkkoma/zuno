@@ -545,6 +545,7 @@ fn rt_lock_sent() -> bool {
 // 全部足しても、これより短い (server/table.go が確かめる)。だから、数や記号を書くときは調べない。
 fn rt_sql_i64(v: i64) { rt_raw_i32(v) }
 fn rt_sql_i32(v: i64) { rt_raw_i32(v) }
+fn rt_sql_id(v: id) { rt_raw_text(v) }
 fn rt_sql_bool(v: bool) { if v { rt_raw("1") } else { rt_raw("0") } }
 fn rt_sql_str(s: str) {
   rt_raw("_utf8mb4 ")
@@ -706,6 +707,10 @@ fn rt_same_i32(a: i32?, b: i32?) -> bool {
   if a == none || b == none { return a == none && b == none }
   return a.or(0) == b.or(0)
 }
+fn rt_same_id(a: id?, b: id?) -> bool {
+  if a == none || b == none { return a == none && b == none }
+  return a.or(0) == b.or(0)
+}
 fn rt_same_bool(a: bool?, b: bool?) -> bool {
   if a == none || b == none { return a == none && b == none }
   return a.or(false) == b.or(false)
@@ -760,6 +765,24 @@ fn rt_db_i64() -> i64 {
   if bad != 0 { panic("MySQL の値が整数ではありません") }
   if negative { return v }
   return -v
+}
+
+// 届いたデータは次を読むと消えるので、写しておく。
+fn rt_db_id() -> id {
+  let p = rt_row + 1
+  let n = load8(rt_row)
+  if n == 0 || rt_id_len(p) != n { return rt_db_id_slow() }
+  rt_row = p + n
+  let q = alloc(24)
+  store64(q, load64(p))
+  store64(q + 8, load64(p + 8))
+  store64(q + 16, load64(p + 16))
+  return make_str(q, n)
+}
+fn rt_db_id_slow() -> id {
+  let v = rt_db_i64()
+  if v < 0 { panic("MySQL の値が負の数なので、id にできません") }
+  return rt_make_id(v)
 }
 
 fn rt_db_i32() -> i32 { return rt_db_i64() }
@@ -873,6 +896,18 @@ fn rt_db_raw_i64() {
   rt_row = p + n
 }
 
+// 行の中の id を、そのまま JSON に写す。
+fn rt_db_raw_id() {
+  let p = rt_row + 1
+  let n = load8(rt_row)
+  if n == 0 || rt_id_len(p) != n {
+    rt_raw_id(rt_db_id_slow())
+    return
+  }
+  rt_raw_id(make_str(p, n))
+  rt_row = p + n
+}
+
 // ---- トランザクション ----
 
 // api の処理を始める前に呼ばれる。tx は書き込みがあるか、once は idempotent か。
@@ -945,7 +980,7 @@ fn rt_db_commit() {
     rt_sql_next("")
     store64(rt_w_address() + RT_W_MARKS + w.marks * 16 - 16, RT_ONCE_MARK)
     rt_put("INSERT INTO `zuno_idempotency` (`player_id`,`idem_key`,`request`,`response`,`log`) VALUES (")
-    rt_put_i32(rt_player)
+    rt_sql_id(rt_player)
     rt_put(",")
     rt_sql_hex(str_ptr(w.key), w.key.len)
     rt_put(",")
@@ -970,7 +1005,7 @@ fn rt_db_commit() {
 fn rt_sql_once_key() {
   let w = rt_w
   rt_put("`player_id`=")
-  rt_put_i32(rt_player)
+  rt_sql_id(rt_player)
   rt_put(" AND `idem_key`=")
   rt_sql_hex(str_ptr(w.key), w.key.len)
 }

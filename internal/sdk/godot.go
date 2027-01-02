@@ -136,7 +136,7 @@ func (g *godot) typ(t *syntax.TypeExpr) string {
 		}
 		return "Array"
 	}
-	plain := map[string]string{"i64": "int", "i32": "int", "Instant": "int", "bool": "bool", "str": "String", "GameDay": "String"}[t.Name]
+	plain := map[string]string{"i64": "int", "i32": "int", "Instant": "int", "bool": "bool", "str": "String", "id": "String", "GameDay": "String"}[t.Name]
 	if plain == "" {
 		if !g.classes[t.Name] {
 			g.classes[t.Name] = true
@@ -156,7 +156,7 @@ func (g *godot) parse(t *syntax.TypeExpr, x string) string {
 	switch t.Name {
 	case "i64", "i32", "Instant":
 		value = "int(" + x + ")"
-	case "bool", "str", "GameDay":
+	case "bool", "str", "id", "GameDay":
 	default:
 		value = g.typ(t) + ".from_json(" + x + ")"
 	}
@@ -195,7 +195,7 @@ func (g *godot) send(t *syntax.TypeExpr, x string) string {
 	switch t.Name {
 	case "i64": // JSON の数値は、大きいと正確に届かない
 		value = "str(" + x + ")"
-	case "i32", "Instant", "bool", "str", "GameDay":
+	case "i32", "Instant", "bool", "str", "id", "GameDay":
 	default:
 		value = x + ".to_json()"
 	}
@@ -215,6 +215,8 @@ func note(t *syntax.TypeExpr) string {
 			continue
 		case e.Name == "Instant":
 			parts = append(parts, "1970 年からのミリ秒")
+		case e.Name == "id":
+			parts = append(parts, "ID")
 		case e.Name == "GameDay":
 			parts = append(parts, "ゲーム内の日付。2027-01-01 の形")
 		case e.Name == "str" && e.Cap > 0:

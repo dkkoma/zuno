@@ -35,22 +35,22 @@ master Banner {
 
 // テーブルの行は 1 人につき 1 行か、1 人の持ち物 1 種類につき 1 行。
 table Player {
-  id: i64 key
+  id: id key
   name: str(20)
   gems: i32(0..)
 }
 table Device {
   key_hash: str(64) key
-  player_id: i64
+  player_id: id
 }
 table PlayerItem {
-  player_id: i64 key
+  player_id: id key
   item_id: i32 key
   count: i32
 }
 
 table LoginBonus {
-  player_id: i64 key
+  player_id: id key
   day: GameDay key
 }
 
@@ -59,7 +59,7 @@ event BonusReceived { day: GameDay, gems: i32 }
 event GachaDrawn { banner_id: i32, master: str, count: i32, gems: i32, items: [Item; ..10] }
 
 // 端末の鍵は、ハッシュだけを保存する。データベースが漏れても、ログインには使えない。
-api /register (device_key: str, name: str(20)) -> { player_id: i64 } {
+api /register (device_key: str, name: str(20)) -> { player_id: id } {
   require device_key.len >= 32 else fail WeakDeviceKey
   require name.len > 0 else fail BadName
   let player_id = new_id()

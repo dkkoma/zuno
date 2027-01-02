@@ -134,6 +134,7 @@ func JSONSize(name string) int {
 	return map[string]int{
 		"i64":     len(`"-9223372036854775808"`),
 		"i32":     len("-2147483648"),
+		"id":      len(`"9223372036854775807"`),
 		"bool":    len("false"),
 		"Instant": len(`"2027-01-01T00:00:00.000Z"`),
 		"GameDay": len(`"2027-01-01"`),
@@ -174,6 +175,9 @@ var (
 	I32  = &Type{Name: "i32"}
 	Bool = &Type{Name: "bool"}
 	Str  = &Type{Name: "str"}
+	// ID は、行や人を見分ける番号。0 から i64 の最大まで。計算はできない。
+	// 中身は、検査済みの 10 進の文字。JSON や SQL に書くたびに、数から直さずに済む。
+	ID = &Type{Name: "id"}
 	// Instant は世界共通の瞬間。1970 年からのミリ秒で表す。
 	Instant = &Type{Name: "Instant"}
 	// GameDay はゲーム内の日付。1970-01-01 からの日数で表す。
@@ -188,12 +192,15 @@ func Same(a, b *Type) bool {
 	return a == b || a.Elem != nil && b.Elem != nil && a.Cap == b.Cap && Same(a.Elem, b.Elem)
 }
 
+// Text は、値が「場所」と「長さ」で表す文字か。
+func (t *Type) Text() bool { return t == Str || t == ID }
+
 // Words は、値が 8 バイトの箱をいくつ使うか。
 // str は「場所」と「長さ」で 2 つ。構造体とリストは「場所」だけなので 1 つ。
 // i64? などは、値を入れた箱の「場所」で、値がなければ 0。
 func (t *Type) Words() int {
 	switch t {
-	case Str:
+	case Str, ID:
 		return 2
 	case Void:
 		return 0

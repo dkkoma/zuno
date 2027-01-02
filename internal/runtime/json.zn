@@ -52,6 +52,56 @@ fn rt_json_i64() -> i64 {
   return rt_json_i64_at(rt_js)
 }
 
+// p から並ぶ数字の数を返す。id にできる並びでなければ 0。続く文字は調べない。
+fn rt_id_len(p: i64) -> i64 {
+  let mut n = 0
+  let mut others = rt_not_digits(load64(p))
+  if others == 0 {
+    others = rt_not_digits(load64(p + 8))
+    n = 8
+    if others == 0 {
+      others = rt_not_digits(load64(p + 16))
+      n = 16
+      if others == 0 { return 0 }
+    }
+  }
+  n = n + (low_bit(others) >> 3)
+  if n >= 19 && (n > 19 || load8(p) == '9') { return 0 } // i64 に入らないかもしれない。数に直して確かめる
+  if load8(p) == '0' && n > 1 { return 0 }
+  return n
+}
+
+// 数に直す。トークンの中では、8 バイトの数で持つ。
+fn rt_id_number(v: id) -> i64 {
+  let s: str = v
+  let mut p = str_ptr(s)
+  let end = p + s.len
+  let head = ((s.len - 1) & 7) + 1 // 先頭の 1 から 8 桁。残りは 8 の倍数になる
+  let mut n = rt_parse_8digits(shift_left(load64(p), 64 - head * 8))
+  p = p + head
+  while p < end {
+    n = n * 100000000 + rt_parse_8digits(load64(p))
+    p = p + 8
+  }
+  return n
+}
+
+// 引用符で囲んだ普通の形なら、数に直さず、受信バッファの中をそのまま指す。
+fn rt_json_id() -> id {
+  if load8(rt_js) <= ' ' { rt_ws() }
+  if load8(rt_js) == '"' {
+    let p = rt_js + 1
+    let n = rt_id_len(p)
+    if n > 0 && load8(p + n) == '"' {
+      rt_js = p + n + 1
+      return make_str(p, n)
+    }
+  }
+  let v = rt_json_i64_at(rt_js)
+  if v < 0 { throw("BadRequest") }
+  return rt_make_id(v)
+}
+
 // 8 バイトの中で数字ではない場所に、0 でないビットを立てる。全て数字なら 0 を返す。
 // 数字は 0x30 から 0x39 なので、上の 4 ビットがどれも 3 で、6 を足しても 3 のままなら数字。
 // 6 を足したときの繰り上がりで後ろのバイトがずれることはあるが、最初の場所は必ず正しい。
@@ -470,6 +520,18 @@ fn rt_raw_i64(n: i64) {
   store64(p + 17, load64(start + 16))
   store8(p + 1 + size, '"')
   rt_out = p + size + 2
+}
+
+fn rt_raw_id(v: id) {
+  let s: str = v
+  let p = str_ptr(s)
+  let q = rt_out
+  store8(q, '"')
+  store64(q + 1, load64(p))
+  store64(q + 9, load64(p + 8))
+  store64(q + 17, load64(p + 16))
+  store8(q + 1 + s.len, '"')
+  rt_out = q + s.len + 2
 }
 
 fn rt_raw_bool(b: bool) {

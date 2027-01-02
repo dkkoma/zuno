@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-// shape は、でたらめに作った型。name は i64 i32 bool str か、構造体の名前。
+// shape は、でたらめに作った型。name は i64 i32 id bool str か、構造体の名前。
 type shape struct {
 	name   string
 	elem   *shape // リスト
@@ -70,6 +70,8 @@ func (g *shaper) shape(depth int) *shape {
 func (g *shaper) solid(depth int) *shape {
 	k := g.rng.IntN(9)
 	switch {
+	case k == 0:
+		return &shape{name: "id"}
 	case k < 2 || depth == 0 && k > 5:
 		return &shape{name: "i64"}
 	case k == 2:
@@ -198,6 +200,12 @@ func (g *shaper) value(t *shape) (in, want string) {
 	case t.name == "i64":
 		n := number(64)
 		return integer(n, g.rng.IntN(2) == 0), fmt.Sprintf(`"%d"`, n)
+	case t.name == "id": // 桁数の境目をよく通るように、でたらめな長さにする
+		n := g.rng.Int64() >> g.rng.IntN(63)
+		if g.rng.IntN(8) == 0 {
+			n = []int64{0, math.MaxInt64, 999999999999999999, 1000000000000000000, 8999999999999999999, 9000000000000000000}[g.rng.IntN(6)]
+		}
+		return integer(n, g.rng.IntN(3) > 0), fmt.Sprintf(`"%d"`, n)
 	case t.name == "i32":
 		n := number(32)
 		return integer(n, g.rng.IntN(5) == 0), fmt.Sprint(n)
@@ -459,6 +467,12 @@ func (j *judge) read(t *shape) string {
 		return out + "]"
 	case t.name == "i64":
 		return fmt.Sprintf(`"%d"`, integer(64))
+	case t.name == "id":
+		n := integer(64)
+		if n < 0 {
+			j.fail()
+		}
+		return fmt.Sprintf(`"%d"`, n)
 	case t.name == "i32":
 		return fmt.Sprint(integer(32))
 	case t.name == "bool":

@@ -16,24 +16,24 @@ config {
 // i32(0..) は 0 以上。プログラムに誤りがあっても、マイナスのジェムは保存されない。
 // unique を付けると、その項目で引けて、同じ値の行は 2 つ作れない。
 table Player {
-  id: i64 key
+  id: id key
   name: str(20) unique
   gems: i32(0..)
 }
 
 // ? を付けた項目は、値がないことがある。JSON では null、MySQL では NULL になる。
 table Mail {
-  player_id: i64 key
-  mail_id: i64 key
+  player_id: id key
+  mail_id: id key
   title: str(40)
   gems: i32(0..1000)?
   opened: Instant?
   expires: Instant
 }
 
-event MailOpened { mail_id: i64, gems: i32 }
+event MailOpened { mail_id: id, gems: i32 }
 
-api /join (name: str(20)) -> { player_id: i64, token: str } {
+api /join (name: str(20)) -> { player_id: id, token: str } {
   require name.len > 0 else fail BadName
   let id = new_id()
   Player.insert({ id, name, gems: 100 }) else fail NameTaken
@@ -53,7 +53,7 @@ api /mail/send (to: str(20), title: str(40), gems: i32(1..1000)?) auth player_id
 }
 
 // 新しい順に 20 通ずつ。new_time_id で作った番号は、作った順に並ぶ。続きは、最後の mail_id を before に入れて読む。
-api /mail/list (before: i64?) -> { mails: [Mail; ..20] } auth player_id {
+api /mail/list (before: id?) -> { mails: [Mail; ..20] } auth player_id {
   if before == none {
     let mails: [Mail; ..20] = Mail.last(player_id)
     return { mails }
@@ -62,7 +62,7 @@ api /mail/list (before: i64?) -> { mails: [Mail; ..20] } auth player_id {
   return { mails }
 }
 
-api /mail/open (mail_id: i64) -> { gems: i32 } auth player_id idempotent {
+api /mail/open (mail_id: id) -> { gems: i32 } auth player_id idempotent {
   let mut mail = Mail.lock(player_id, mail_id) else fail UnknownMail
   let mut player = Player.lock(player_id) else fail UnknownPlayer
   require mail.opened == none else fail AlreadyOpened
@@ -74,7 +74,7 @@ api /mail/open (mail_id: i64) -> { gems: i32 } auth player_id idempotent {
   return { gems: player.gems }
 }
 
-api /mail/delete (mail_id: i64) auth player_id { Mail.delete(player_id, mail_id) }
+api /mail/delete (mail_id: id) auth player_id { Mail.delete(player_id, mail_id) }
 
 // 退会。キーの前半が一致する行を、まとめて消す。
 api /leave () auth player_id {

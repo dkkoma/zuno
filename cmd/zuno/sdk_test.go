@@ -21,7 +21,7 @@ import (
 
 const sdkSource = `
 config { client { min_version: 1.2.0 } }
-table Player { id: i64 key
+table Player { id: id key
   gems: i32(0..) }
 struct Node { n: i32, tag: str?, when: Instant, day: GameDay? }
 struct Deep { lists: [[i64; ..3]; ..3], nodes: [Node; ..3], maybe: [i32?; ..3], node: Node?, class: str }
@@ -32,7 +32,7 @@ api /echo (big: i64, d: Deep, flag: bool, opt: i64?) -> { big: i64, d: Deep, fla
 api /long (text: str(16000)) -> { text: str } { return { text } }
 api /get (n: i32(1..3)) { check(n) }
 fn check(n: i32) { if n == 2 { fail Two } }
-api /join (id: i64) -> { token: str } {
+api /join (id: id) -> { token: str } {
   Player.insert({ id, gems: 10 }) else fail Joined
   return { token: issue_token(id, 1h) }
 }
@@ -90,7 +90,7 @@ func _initialize() -> void:
 	show("two", await api.get_(2))
 	show("ok", await api.get_(3))
 
-	var joined = await api.join(77)
+	var joined = await api.join("77")
 	show("join", joined)
 	show("unauthorized", await api.buy(3))
 	api.token = joined.token

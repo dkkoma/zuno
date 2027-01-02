@@ -28,14 +28,14 @@ import (
 
 const dbSource = `
 table Player {
-  id: i64 key
+  id: id key
   name: str(20)
   gems: i32
   vip: bool
   total: i64
 }
 table PlayerItem {
-  player_id: i64 key
+  player_id: id key
   item_id: i32 key
   count: i32
 }
@@ -46,22 +46,22 @@ event Bought { item_id: i32 }
 
 api /ping () { }
 api /add (a: i64, b: i64) -> { sum: i64 } { return { sum: a + b } }
-api /login (id: i64) -> { token: str } { return { token: issue_token(id, 3600) } }
+api /login (id: id) -> { token: str } { return { token: issue_token(id, 3600) } }
 
-api /join (id: i64, name: str, vip: bool, total: i64) {
+api /join (id: id, name: str, vip: bool, total: i64) {
   Player.insert({ id, name, vip, total, gems: 1000000 }) else fail AlreadyJoined
 }
-api /join/twice (id: i64) {
+api /join/twice (id: id) {
   let p: Player = { id, name: "", vip: false, total: 0, gems: 0 }
   Player.insert(p)
   Player.insert(p)
 }
-api /player (id: i64) -> { player: Player, items: [PlayerItem; ..3] } {
+api /player (id: id) -> { player: Player, items: [PlayerItem; ..3] } {
   let player = Player.get(id) else fail NoPlayer
   let items: [PlayerItem; ..3] = PlayerItem.list(id)
   return { player, items }
 }
-api /rename (id: i64, name: str, vip: bool, total: i64) -> { player: Player } {
+api /rename (id: id, name: str, vip: bool, total: i64) -> { player: Player } {
   let mut p = Player.lock(id) else fail NoPlayer
   let mut same = Player.lock(id) else fail NoPlayer
   p.name = name
@@ -76,24 +76,24 @@ fn spend(mut p: Player, gems: i32) {
   require p.gems >= gems else fail NotEnoughGems
   p.gems = p.gems - gems
 }
-api /items/add (id: i64, item_id: i32, count: i32) -> { now: i32 } {
+api /items/add (id: id, item_id: i32, count: i32) -> { now: i32 } {
   let mut now = count
   for item in PlayerItem.get_all(id, [item_id]) { now = now + item.count }
   PlayerItem.add({ player_id: id, item_id, count })
   return { now }
 }
-api /items/many (id: i64, n: i32, ok: bool) {
+api /items/many (id: id, n: i32, ok: bool) {
   for i in 0..n {
     PlayerItem.add({ player_id: id, item_id: i, count: 1 })
   }
   require ok else fail Canceled
 }
-api /huge (id: i64) {
+api /huge (id: id) {
   let player = Player.lock(id) else fail NoPlayer
   let mut s = "x"
   for _ in 0..100 { s = s + s }
 }
-api /items/clash (id: i64) {
+api /items/clash (id: id) {
   let item = PlayerItem.lock(id, 1) else fail NoItem
   PlayerItem.add({ player_id: id, item_id: 1, count: 1 })
 }
@@ -112,7 +112,7 @@ api /buy (item_id: i32) -> { gems: i32 } auth id idempotent {
   log Bought { item_id }
   return { gems: p.gems }
 }
-api /give (to: i64, gems: i32) auth id idempotent {
+api /give (to: id, gems: i32) auth id idempotent {
   let mut me = Player.lock(id) else fail NoPlayer
   let mut other = Player.lock(to) else fail NoPlayer
   spend(me, gems)
@@ -266,15 +266,15 @@ func TestDB(t *testing.T) {
 	}{
 		{"作る", "/join", `{"id":1,"name":"勇者","vip":true,"total":-9223372036854775808}`, 200, `{}`},
 		{"重複", "/join", `{"id":1,"name":"","vip":true,"total":0}`, 422, `{"error":"AlreadyJoined"}`},
-		{"危険な文字", "/join", `{"id":-9223372036854775808,"name":"'\"\\;--\u0000\n%_😀","vip":false,"total":9223372036854775807}`, 200, `{}`},
+		{"危険な文字", "/join", `{"id":"9223372036854775807","name":"'\"\\;--\u0000\n%_😀","vip":false,"total":9223372036854775807}`, 200, `{}`},
 		{"長すぎる文字列", "/join", `{"id":5,"name":"123456789012345678901","vip":false,"total":0}`, 500, internal},
 		{"長すぎたら作られない", "/player", `{"id":5}`, 422, `{"error":"NoPlayer"}`},
 		{"20 文字ちょうど", "/join", `{"id":5,"name":"あいうえおかきくけこさしすせそたちつてと","vip":false,"total":0}`, 200, `{}`},
 		{"名前のない重複", "/join/twice", `{"id":6}`, 500, internal},
 		{"取り消される", "/player", `{"id":6}`, 422, `{"error":"NoPlayer"}`},
 		{"読む", "/player", `{"id":1}`, 200, `{"player":{"id":"1","name":"勇者","gems":1000000,"vip":true,"total":"-9223372036854775808"},"items":[]}`},
-		{"危険な文字を読む", "/player", `{"id":"-9223372036854775808"}`, 200,
-			`{"player":{"id":"-9223372036854775808","name":"'\"\\;--\u0000\n%_😀","gems":1000000,"vip":false,"total":"9223372036854775807"},"items":[]}`},
+		{"危険な文字を読む", "/player", `{"id":"9223372036854775807"}`, 200,
+			`{"player":{"id":"9223372036854775807","name":"'\"\\;--\u0000\n%_😀","gems":1000000,"vip":false,"total":"9223372036854775807"},"items":[]}`},
 		{"変える", "/rename", `{"id":1,"name":"","vip":false,"total":7}`, 200, `{"player":{"id":"1","name":"","gems":999999,"vip":false,"total":"7"}}`},
 		{"変わっている", "/player", `{"id":1}`, 200, `{"player":{"id":"1","name":"","gems":999999,"vip":false,"total":"7"},"items":[]}`},
 		{"足して作る", "/items/add", `{"id":1,"item_id":2,"count":5}`, 200, `{"now":5}`},

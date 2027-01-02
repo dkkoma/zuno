@@ -22,7 +22,7 @@ global rt_token_key: i64   // 新しいトークンに使う鍵の番号。鍵�
 
 global rt_bearer: i64      // 届いたトークンの場所。なければ 0
 global rt_bearer_len: i64
-global rt_player: i64      // 確かめたプレイヤーの ID
+global rt_player: id      // 確かめたプレイヤーの ID
 global rt_has_player: bool
 
 fn rt_hex_digit(c: i64) -> i64 {
@@ -211,11 +211,11 @@ fn rt_base64_value(c: i64) -> i64 {
 }
 
 // プレイヤー id が、これから seconds 秒の間だけ使えるトークンを作る。
-fn issue_token(id: i64, seconds: i64) -> str {
+fn issue_token(player: id, seconds: i64) -> str {
   if seconds < 1 || seconds > 315360000 { panic("トークンの有効期間は 1 秒から 10 年までです") }
   let expires = rt_time() + seconds
   store64(rt_token, rt_token_key | expires << 8)
-  store64(rt_token + 8, id)
+  store64(rt_token + 8, rt_id_number(player))
   rt_token_sign(rt_token_keys + rt_token_key * 72)
   copy(rt_token + 16, rt_token_mac, 32)
   let out = alloc(64)
@@ -233,7 +233,7 @@ fn issue_token(id: i64, seconds: i64) -> str {
 }
 
 // Authorization ヘッダーのトークンを確かめ、プレイヤーの ID を返す。
-fn rt_auth() -> i64 {
+fn rt_auth() -> id {
   rt_status = 401
   if rt_bearer == 0 || rt_bearer_len != 64 { throw("Unauthorized") }
   if unbase64(rt_token, rt_bearer) { throw("Unauthorized") }
@@ -247,7 +247,9 @@ fn rt_auth() -> i64 {
   let diff = (load64(sent) ^ load64(mac)) | (load64(sent + 8) ^ load64(mac + 8)) | (load64(sent + 16) ^ load64(mac + 16)) | (load64(sent + 24) ^ load64(mac + 24))
   if diff != 0 { throw("Unauthorized") }
   if shift_right(load64(rt_token), 8) <= rt_time() { throw("TokenExpired") }
-  rt_player = load64(rt_token + 8)
+  let n = load64(rt_token + 8)
+  if n < 0 { throw("Unauthorized") } // id は 0 以上
+  rt_player = rt_make_id(n)
   rt_has_player = true
   return rt_player
 }

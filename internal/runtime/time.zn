@@ -31,14 +31,14 @@ global rt_last_id: i64
 // 手紙や履歴のように、新しい順に読む行に使う。いつ作ったかが分かってしまうので、
 // プレイヤーの番号のように当てられたくないものには new_id を使う。
 // 同じサーバーの中では必ず増える。別のサーバーが同じミリ秒に作ったものとは、前後することがある。
-fn new_time_id() -> i64 {
+fn new_time_id() -> id {
   let at: i64 = now() // ミリ秒。時刻の型のまま引くと、秒の計算になる
   let mut since = at - 1577836800000
   if since < 0 { since = 0 } // TEST_NOW で昔にしたとき
-  let mut id = since << 21 | rt_random64() & 0x1fffff
-  if id <= rt_last_id { id = rt_last_id + 1 + (rt_random64() & 0x3ff) }
-  rt_last_id = id
-  return id
+  let mut n = since << 21 | rt_random64() & 0x1fffff
+  if n <= rt_last_id { n = rt_last_id + 1 + (rt_random64() & 0x3ff) }
+  rt_last_id = n
+  return rt_make_id(n)
 }
 
 // 曜日。日曜が 0、土曜が 6。
