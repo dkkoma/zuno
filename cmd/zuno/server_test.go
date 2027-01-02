@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -274,7 +275,8 @@ func (s *server) raw(t *testing.T, parts ...string) (out string, closed bool) {
 		}
 	}
 	wait := 300 * time.Millisecond
-	if strings.Contains(strings.Join(parts, ""), "Connection: close\r\n") {
+	all := strings.ToLower(strings.Join(parts, ""))
+	if regexp.MustCompile(`connection:\s*close\r\n| http/1\.0\r\n`).MatchString(all) { // サーバーが閉じるまで待つ
 		wait = 10 * time.Second
 	}
 	buf := make([]byte, 1<<16)
