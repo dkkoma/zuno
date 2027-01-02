@@ -246,11 +246,16 @@ func tap(listen, server string) {
 					return
 				}
 				size := int64(head[0]) | int64(head[1])<<8 | int64(head[2])<<16
-				if head[3] == 0 && head[4] == 3 {
+				body := make([]byte, max(size-1, 0))
+				if _, err := io.ReadFull(down, body); err != nil {
+					return
+				}
+				if bytes.Contains(body, []byte("`zuno_idempotency` WHERE `created_at`<")) {
+					fmt.Println("掃除", size) // 古い冪等レコードを消す SQL。リクエストとは関係なく送られる
+				} else if head[3] == 0 && head[4] == 3 {
 					fmt.Println("SQL", size)
 				}
-				up.Write(head)
-				if _, err := io.CopyN(up, down, size-1); err != nil {
+				if _, err := up.Write(append(head, body...)); err != nil {
 					return
 				}
 			}
