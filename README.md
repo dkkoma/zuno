@@ -57,6 +57,7 @@ go test ./...                 # 全部。Docker を使う。1 分弱
 bench/run.sh                  # CPU だけの API を Go と比べる
 bench/mysql.sh                # 計測用の MySQL を準備する
 bench/gacha.sh                # MySQL を使うガチャを Go と比べる
+bench/all.sh                  # 見本の API 全部で、残っている検査や変換を数える
 bench/soak.sh 5m              # でたらめなリクエストを流し続け、メモリの増え方を見る
 ```
 
