@@ -1,14 +1,15 @@
 // 時刻と分析ログ。
 //
 // ログは 1 行に 1 件の JSON で、標準出力に書く。
-//   {"event":"GachaDrawn","id":"...","time":"2027-01-01T00:00:00.123456Z","player":"123","data":{...}}
+//   {"event":"GachaDrawn","id":"...","time":"2027-01-01T00:00:00.123456789Z","player":"123","data":{...}}
 // player は、auth を付けた api だけに入る。
 // id は 1 件ごとに違う 128 ビットの数。同じログが 2 回届いたときに、集計側で除くのに使う。
 
 const RT_SYS_CLOCK_GETTIME = 228
 const RT_SYS_GETRANDOM = 318
 
-global rt_now: i64 // 1970 年からのマイクロ秒。まだ調べていなければ 0
+global rt_now: i64   // 今の時刻。1970 年からの秒。まだ調べていなければ 0
+global rt_nanos: i64 // 今の時刻の、1 秒に満たない分 (ナノ秒)
 
 global rt_log_base: i64  // ログのバッファの先頭
 global rt_log: i64       // 次に書く場所
@@ -16,11 +17,14 @@ global rt_log_id: i64    // ID の前半の 16 文字。起動ごとに乱数で
 global rt_log_count: i64 // 乱数から始めて、1 件ごとに 1 増やす
 global rt_log_out: i64   // ログを書いている間、レスポンスの場所を覚えておく
 global rt_log_out_end: i64
+global rt_log_second: i64 // rt_log_clock に書いてある時刻 (秒)
+global rt_log_clock: i64  // "2027-01-01T00:00:00." までの文字
 
 fn rt_log_init() {
   let p = alloc(16)
   if syscall(RT_SYS_GETRANDOM, p, 16, 0, 0, 0, 0) != 16 { rt_must(-5, "getrandom") }
   rt_log_id = alloc(16)
+  rt_log_clock = alloc(32)
   rt_put_hex64(rt_log_id, load64(p))
   rt_log_count = load64(p + 8)
   rt_log_base = rt_must(rt_mmap(RT_LOG_SIZE) - 1, "mmap") + 1
@@ -109,12 +113,37 @@ fn rt_ask_clock(kind: i64) {
 }
 
 // 今の時刻。1 回の epoll で届いた分を処理する間は、同じ値を使い回す。
+// 秒を返し、残りのナノ秒は rt_nanos に入れる。1 つの整数にまとめると、2262 年までしか表せない。
 fn rt_time() -> i64 {
   if rt_now == 0 {
     rt_ask_clock(0)
-    rt_now = load64(rt_scratch) * 1000000 + load64(rt_scratch + 8) / 1000 + rt_shift
+    rt_now = load64(rt_scratch)
+    rt_nanos = load64(rt_scratch + 8)
+    if rt_shift != 0 { // テストのときだけ
+      let seconds = rt_floor_div(rt_shift, 1000)
+      let nanos = rt_nanos + (rt_shift - seconds * 1000) * 1000000
+      rt_now = rt_now + seconds + nanos / 1000000000
+      rt_nanos = nanos % 1000000000
+    }
   }
   return rt_now
+}
+
+// 今の時刻を、2027-01-01T00:00:00.123456789Z の形で、p に 30 バイト書く。
+// 重いのは年月日を割り出す計算。同じ秒の間は変わらないので、前に書いた文字を写す。
+fn rt_put_log_time(p: i64) {
+  let second = rt_time()
+  if second != rt_log_second {
+    rt_put_datetime(rt_log_clock, second * 1000, 'T')
+    rt_log_second = second
+  }
+  store64(p, load64(rt_log_clock))
+  store64(p + 8, load64(rt_log_clock + 8))
+  store32(p + 16, load32(rt_log_clock + 16))
+  let first = rt_nanos / 100000000
+  store8(p + 20, '0' + first)
+  store64(p + 21, rt_8digits(rt_nanos - first * 100000000))
+  store8(p + 29, 'Z')
 }
 
 fn rt_put_2digits(p: i64, n: i64) { store16(p, load16(str_ptr(rt_digits()) + n * 2)) }
@@ -142,8 +171,8 @@ fn rt_log_begin(head: str) {
   rt_log_count = wrap_add(rt_log_count, 1)
   rt_out = p + 32
   rt_put("\",\"time\":\"")
-  rt_format_time(rt_out, rt_time())
-  rt_out = rt_out + 27
+  rt_put_log_time(rt_out)
+  rt_out = rt_out + 30
   if rt_has_player {
     rt_put("\",\"player\":")
     rt_put_i64(rt_player)

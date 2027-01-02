@@ -12,7 +12,7 @@ const RT_MIN_DAY = -719162 // 0001-01-01
 const RT_MAX_DAY = 2932896 // 9999-12-31
 const RT_BAD_TIME = -9223372036854775807
 
-global rt_shift: i64 // テスト用に時計をずらす量 (マイクロ秒)
+global rt_shift: i64 // テスト用に時計をずらす量 (ミリ秒)
 global rt_zones: i64 // 使うタイムゾーンごとの、時差の表の場所
 
 // 割り算。余りが負にならないように、小さいほうへ丸める。
@@ -23,7 +23,7 @@ fn rt_floor_div(a: i64, b: i64) -> i64 {
 }
 
 // 今の時刻。1 つのリクエストの間は変わらない。
-fn now() -> Instant { return rt_time() / 1000 }
+fn now() -> Instant { return rt_time() * 1000 + rt_nanos / 1000000 }
 
 global rt_last_id: i64
 
@@ -294,7 +294,7 @@ fn rt_time_init() {
   if fake.len > 0 {
     let ms = rt_read_instant(fake, true)
     if ms == RT_BAD_TIME { rt_must(-22, "TEST_NOW は 2027-01-01T04:00:00+09:00 の形で書きます") }
-    rt_shift = ms * 1000 - rt_time()
+    rt_shift = ms - rt_ms(now())
     rt_now = 0
     rt_write(2, "注意: TEST_NOW があるので、時計をずらして動きます。本番では使わないでください\n")
   }
