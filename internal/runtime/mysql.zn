@@ -146,8 +146,11 @@ fn rt_db_message(p: i64) -> str {
 // SQL の文が失敗した。mark は、その文の印の場所。
 fn rt_db_failed(p: i64, mark: i64) {
   let mut w = rt_w
-  w.committing = false // エラーが返ったので、COMMIT されていないことが分かった
   let code = load16(p + 1)
+  // KILL で中断された。接続はすぐに切れるので、切れたときと同じに扱う。
+  // COMMIT を送った後なら、確定したかどうかは、この返事からは分からない。
+  if code == 1317 { rt_db_lost() }
+  w.committing = false // エラーが返ったので、COMMIT されていないことが分かった
   rt_status = 503
   if code == 1213 { // デッドロック。MySQL がこちらの変更を取り消した
     w.retry = true
